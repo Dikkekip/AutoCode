@@ -18,6 +18,7 @@ import {
 import { tmpdir } from "node:os"
 import { basename, dirname, isAbsolute, relative, resolve } from "node:path"
 import { promisify } from "node:util"
+import { pathCoverage } from "@autocode/governance-runtime"
 import {
   type NativeAcceptanceBinding,
   type NativeAutonomyPolicy,
@@ -642,13 +643,14 @@ export async function runNativeCommand(
 }
 export function planNativeVerification(policy: NativeAutonomyPolicy, files: string[]): NativeVerificationCoveragePlan {
   const validated = validateNativeAutonomyPolicy(policy)
-  const coverage = [...new Set(files)].sort().map((path) => ({
-    path,
-    ruleIds: validated.verification
-      .filter((rule) => !rule.paths || rule.paths.some((root) => nativePathAllowed(path, root)))
-      .map(nativeVerificationRuleId),
-    exemptionIds: (validated.verificationExemptions ?? []).filter((e) => e.paths.includes(path)).map((e) => e.id)
-  }))
+  const coverage = pathCoverage(
+    files,
+    validated.verification.map((rule) => ({
+      id: nativeVerificationRuleId(rule),
+      ...(rule.paths ? { paths: rule.paths } : {})
+    })),
+    validated.verificationExemptions ?? []
+  )
   return {
     policyDigest: nativePolicyDigest(validated),
     ruleIds: validated.verification

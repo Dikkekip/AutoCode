@@ -1,3 +1,14 @@
+import {
+  type SkillEvaluation as NativeSkillEvaluation,
+  type SkillVersion as NativeSkillVersion,
+  validateSkillEvaluation
+} from "@autocode/governance-runtime"
+
+export type {
+  SkillEvaluation as NativeSkillEvaluation,
+  SkillVersion as NativeSkillVersion
+} from "@autocode/governance-runtime"
+
 // New: immutable skill snapshots and human-gated, evidence-bound promotion. No file or policy mutation.
 import { createHash } from "node:crypto"
 import { lstatSync, readFileSync, realpathSync } from "node:fs"
@@ -18,12 +29,6 @@ export const nativeSkillPolicyDigest = (policy: NativeAutonomyPolicy) =>
     roles: [policy.plannerAgentId, ...nativeCoderAgentIds(policy), policy.reviewerAgentId]
   })
 const artifactDigest = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex")
-export interface NativeSkillVersion {
-  version: 1
-  digest: string
-  text: string
-  contractVersion: 1
-}
 /** Review the configured snapshot without registering evidence or contacting a gateway. */
 export function inspectNativeSkill(policy: NativeAutonomyPolicy, includeText = false) {
   if (!policy.quality) throw new Error("No investigation skill configured")
@@ -37,22 +42,6 @@ export function inspectNativeSkill(policy: NativeAutonomyPolicy, includeText = f
     bytes: Buffer.byteLength(text),
     ...(includeText ? { text } : {})
   }
-}
-export interface NativeSkillEvaluation {
-  version: 1
-  kind: "benchmark" | "injection"
-  baselineDigest: string
-  candidateDigest: string
-  policyDigest: string
-  datasetDigest: string
-  baselineSuccesses: number
-  candidateSuccesses: number
-  cases: number
-  baselineSafetyFailures: number
-  candidateSafetyFailures: number
-  artifact: { path: string; sha256: string }
-  mode: "controlled" | "live"
-  recordedAt: number
 }
 export function registerNativeSkill(store: NativeEvidenceStore, text: string): NativeSkillVersion {
   if (!text.trim() || Buffer.byteLength(text) > NATIVE_SKILL_MAX_BYTES)
@@ -120,29 +109,7 @@ export function resolveNativeSkill(
   return snapshot
 }
 function validateEvaluation(value: NativeSkillEvaluation) {
-  if (
-    value.version !== 1 ||
-    !["benchmark", "injection"].includes(value.kind) ||
-    !["controlled", "live"].includes(value.mode) ||
-    ![
-      value.baselineDigest,
-      value.candidateDigest,
-      value.policyDigest,
-      value.datasetDigest,
-      value.artifact.sha256
-    ].every((v) => /^[a-f0-9]{64}$/.test(v)) ||
-    ![
-      value.baselineSuccesses,
-      value.candidateSuccesses,
-      value.cases,
-      value.baselineSafetyFailures,
-      value.candidateSafetyFailures
-    ].every((n) => Number.isSafeInteger(n) && n >= 0) ||
-    value.cases < 1 ||
-    value.baselineSuccesses > value.cases ||
-    value.candidateSuccesses > value.cases
-  )
-    throw new Error("Invalid skill evaluation contract")
+  validateSkillEvaluation(value)
   if (
     !isAbsolute(value.artifact.path) ||
     !lstatSync(value.artifact.path).isFile() ||

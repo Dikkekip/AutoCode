@@ -11,10 +11,18 @@ import {
   writeFileSync
 } from "node:fs"
 import { dirname, join } from "node:path"
+import type { GovernanceAction, GovernanceMode } from "@autocode/governance-runtime"
+import { buildCommittedContextPack, coderTierDecision, readCommittedExcerpt } from "@autocode/governance-runtime"
 import type { AdapterType } from "@openclaw/domain"
 import { collectT3Candidate } from "./artifacts.js"
+import { T3CapabilityRegistry } from "./capabilities.js"
+import { reviewedT3DispatchPolicy } from "./decisions.js"
 import type { T3Lease } from "./journal.js"
 import { digest, renderT3PersonaPrompt, type T3Role } from "./personas.js"
+import type { T3PromotionPolicy } from "./promotion.js"
+import { T3PromotionGate } from "./promotion.js"
+import { publicationReservations } from "./publication.js"
+import { snapshotT3SkillInTransaction, T3SkillRegistry } from "./skills.js"
 import { assertT3CurrentSource, type T3Source } from "./source.js"
 import { type T3Capabilities, type T3Host, t3Object } from "./transport.js"
 import type { T3Proposal, T3Review, T3Verification, T3Workflow, T3WorkflowEngine } from "./workflow.js"
@@ -25,6 +33,9 @@ export interface T3Route {
   options: Record<string, string | boolean>
 }
 export interface T3CoordinatorConfig {
+  governance?: { mode: GovernanceMode; artifactRoot: string; target: T3PromotionPolicy["target"] }
+  governedSkills?: { artifactRoot: string }
+  measuredCapabilities?: { artifactRoot: string; coderTiers?: boolean }
   parentThreadId: string
   projectId: string
   /** Every legacy adapter preference requires an explicit operator mapping. No implicit provider swaps. */
@@ -105,6 +116,67 @@ export function retainT3DispatchBrief(
   ].join("\n\n")
 }
 
+/** Complete snapshots use private content-addressed artifacts when the inline budget
+ * is exceeded. No workflow, effect or reservation is dropped from planning evidence. */
+export function retainT3GovernanceSnapshot(journalPath: string, snapshot: unknown): unknown {
+  const raw = JSON.stringify(snapshot),
+    bytes = Buffer.byteLength(raw)
+  if (bytes <= 1024 * 1024) return snapshot
+  if (bytes > 32 * 1024 * 1024) throw new Error("Complete governance snapshot exceeds 32 MiB artifact limit")
+  const sha256 = createHash("sha256").update(raw).digest("hex")
+  const directory = join(dirname(journalPath), "governance-snapshots")
+  try {
+    mkdirSync(directory, { mode: 0o700 })
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error
+  }
+  const metadata = statSync(directory)
+  if (
+    realpathSync(directory) !== directory ||
+    !metadata.isDirectory() ||
+    metadata.uid !== process.getuid?.() ||
+    (metadata.mode & 0o077) !== 0
+  )
+    throw new Error("Private immutable governance snapshot directory required")
+  const path = join(directory, `${sha256}.json`)
+  try {
+    writeFileSync(path, raw, { mode: 0o400, flag: "wx" })
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error
+  }
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+  try {
+    const stat = fstatSync(fd)
+    if (
+      !stat.isFile() ||
+      stat.uid !== process.getuid?.() ||
+      (stat.mode & 0o277) !== 0 ||
+      stat.nlink !== 1 ||
+      stat.size !== bytes ||
+      readFileSync(fd, "utf8") !== raw
+    )
+      throw new Error("Immutable governance snapshot identity changed")
+  } finally {
+    closeSync(fd)
+  }
+  const value = snapshot as { workflows?: unknown[]; effects?: unknown[]; publicationReservations?: unknown[] }
+  return {
+    version: 1,
+    complete: true,
+    encoding: "utf-8",
+    path,
+    sha256,
+    bytes,
+    counts: {
+      workflows: value.workflows?.length ?? 0,
+      effects: value.effects?.length ?? 0,
+      publicationReservations: value.publicationReservations?.length ?? 0
+    },
+    instruction:
+      "Read the complete UTF-8 governance snapshot artifact in bounded chunks and verify its SHA-256 before deciding. No rows were omitted."
+  }
+}
+
 /** An event-driven coordinator embedded in an authenticated T3 tool caller.
  * Never polls, starts top-level threads, shells out to a provider, or reads session credentials. */
 export class T3Coordinator {
@@ -160,45 +232,129 @@ export class T3Coordinator {
     if (!["research", "planner", "design", "implementation", "verification", "review", "release"].includes(item.phase))
       throw new Error("Workflow has no dispatchable responsibility")
     const role = item.phase as T3Role
+    const assertGovernance = () => {
+      const dispatchPolicy = reviewedT3DispatchPolicy(this.engine.journal, lease.projectId, this.engine.policyDigest)
+      if (
+        dispatchPolicy.mode === "governed" &&
+        (!this.config.governance ||
+          !this.config.governedSkills ||
+          !this.config.measuredCapabilities ||
+          !this.engine.budget)
+      )
+        throw new Error("Required governed dispatch services unavailable")
+      if (this.config.governance) {
+        const action: GovernanceAction =
+          role === "research"
+            ? "investigate"
+            : role === "planner"
+              ? "propose"
+              : role === "implementation"
+                ? "implement"
+                : role === "verification"
+                  ? "verify"
+                  : "review"
+        new T3PromotionGate(this.engine.journal, this.config.governance.artifactRoot, item.source.repository, [
+          ...this.engine.personas.keys()
+        ]).assert(lease.projectId, this.config.governance.mode, this.engine.policyDigest, action, {
+          scopeDigest: digest(item.proposal?.scope ?? []),
+          target: this.config.governance.target
+        })
+      }
+    }
+    assertGovernance()
     if (role === "research" && this.config.researchBoundary === "require-tool-allowlist")
       throw new Error(
         "Unsupported T3 capability: enforced research tool allowlist; prompt-only operation requires explicit configuration"
       )
     const capabilities = await this.capabilities()
     await this.assertBinding(item, capabilities)
+    assertGovernance()
     if (!capabilities.features.appOwnedSubagents) throw new Error("T3 app-owned subagents unavailable")
     const pending = item.assignments.find((a) => a.status === "prepared" || a.status === "running")
+    let coderIds: readonly string[] | undefined
+    if (role === "implementation" && this.config.measuredCapabilities?.coderTiers) {
+      const pool = this.engine.policy.rolePersonas.implementation
+      const routing = new T3CapabilityRegistry(
+        this.engine.journal,
+        this.config.measuredCapabilities.artifactRoot,
+        item.source.repository,
+        [...this.engine.personas.keys()]
+      ).coderTiers(lease.projectId, this.engine.policyDigest, pool)
+      coderIds = coderTierDecision(
+        { coderAgentId: pool[0]!, coderAgentIds: pool, coderRouting: routing },
+        {
+          allowedPaths: item.proposal!.scope,
+          ...(item.proposal!.complexity ? { complexity: item.proposal!.complexity } : {}),
+          quality: { risk: item.proposal!.risk }
+        },
+        { repairCount: item.repairs, highRisk: item.authorization?.envelope.risk === "high" }
+      ).agentIds
+      if (pending && !coderIds.includes(pending.personaId))
+        throw new Error("Pending coder tier changed; explicit recovery required")
+    }
     const persona = pending
       ? this.engine.personas.get(pending.personaId)!
       : role === "research"
         ? this.engine.personas.get(item.researchPersonaId)!
-        : this.engine.selectPersona(lease.projectId, role)
+        : this.engine.selectPersona(lease.projectId, role, coderIds, item)
     const preference = persona.manager?.preferredAdapterType ?? persona.definition.defaultAdapterPreference
     const route = this.config.routes[preference]
     if (!route) throw new Error(`No authorized T3 provider mapping for ${preference}`)
     this.assertRoute(capabilities, route)
+    if (this.config.measuredCapabilities)
+      new T3CapabilityRegistry(
+        this.engine.journal,
+        this.config.measuredCapabilities.artifactRoot,
+        item.source.repository,
+        [...this.engine.personas.keys()]
+      ).assert(lease.projectId, {
+        agentId: persona.definition.id,
+        providerInstanceId: route.providerInstanceId,
+        model: route.model,
+        policyDigest: this.engine.policyDigest
+      })
+    this.engine.journal.transaction(lease, () =>
+      snapshotT3SkillInTransaction(this.engine.journal, lease.projectId, skill.content)
+    )
+    const governedSkill = this.config.governedSkills
+      ? new T3SkillRegistry(this.engine.journal, this.config.governedSkills.artifactRoot, item.source.repository, [
+          ...this.engine.personas.keys()
+        ]).resolve(lease.projectId, skill.content, this.engine.policyDigest)
+      : null
     const revision = item.candidate?.revision ?? item.source.revision
-    const assignmentId =
+    let assignmentId =
       pending?.id ?? digest({ project: lease.projectId, workflow: id, ordinal: item.assignments.length + 1 })
     // Freeze governance at assignment preparation so usage/board updates cannot
     // change the prompt when reattaching a confirmed or uncertain dispatch.
     let governance = this.engine.journal.read(lease.projectId, "dispatch-governance", assignmentId)?.value
     if (!governance) {
-      governance = {
-        policy: this.engine.policy,
-        usage: this.engine.usage(lease.projectId),
-        workflows: this.engine.journal.list<T3Workflow>(lease.projectId, "workflow").map(({ value }) => ({
-          id: value.id,
-          phase: value.phase,
-          board: value.board,
-          sourceRevision: value.source.revision,
-          proposal: value.proposal
-        }))
-      }
-      this.engine.journal.transaction(lease, () =>
-        this.engine.journal.write("dispatch-governance", assignmentId, governance, 0)
-      )
+      governance = this.engine.journal.transaction(lease, () => {
+        const snapshot = {
+          version: 1,
+          capturedAt: Date.now(),
+          fence: lease.fence,
+          control: this.engine.control(lease.projectId),
+          publicationReservations: publicationReservations(this.engine.journal, lease.projectId),
+          effects: this.engine.journal
+            .effects(lease.projectId)
+            .map((e) => ({ id: e.id, tool: e.tool, status: e.status, argumentsDigest: digest(e.arguments) })),
+          policy: this.engine.policy,
+          usage: this.engine.usage(lease.projectId),
+          budgets: this.engine.budget?.explain(lease.projectId) ?? null,
+          workflows: this.engine.journal.list<T3Workflow>(lease.projectId, "workflow").map(({ value }) => ({
+            id: value.id,
+            phase: value.phase,
+            board: value.board,
+            admitted: value.admitted,
+            sourceRevision: value.source.revision,
+            proposal: value.proposal
+          }))
+        }
+        return snapshot
+      })
+      governance = retainT3GovernanceSnapshot(this.engine.journal.path, governance)
     }
+    if (!pending) assignmentId = digest({ request: assignmentId, governance })
     const prompt = renderT3PersonaPrompt({
       persona,
       role,
@@ -208,10 +364,12 @@ export class T3Coordinator {
       sourceManifestDigest: item.source.digest,
       skill,
       context: {
+        governedSkill,
         assignmentId,
         workflowId: id,
         proposal: item.proposal,
         candidate: item.candidate,
+        authorization: item.authorization,
         verification: item.verification,
         review: item.review,
         repairs: item.repairs,
@@ -248,7 +406,6 @@ export class T3Coordinator {
       target: { providerInstanceId: route.providerInstanceId, model: route.model, options: route.options }
     }
     const effectId = `delegate:${assignmentId}`
-    const effect = this.engine.journal.reserveEffect(lease, effectId, "delegate_task", args)
     if (!pending)
       this.engine.prepareAssignment(
         lease,
@@ -260,12 +417,15 @@ export class T3Coordinator {
           personaDigest: persona.digest,
           promptDigest: prompt.digest,
           providerInstanceId: route.providerInstanceId,
+          model: route.model,
           revision
         },
-        estimatedTokens
+        estimatedTokens,
+        { effectId, tool: "delegate_task", arguments: args, governance }
       )
     else if (pending.promptDigest !== prompt.digest || pending.providerInstanceId !== route.providerInstanceId)
       throw new Error("Prepared assignment configuration changed; reconcile before changing it")
+    const effect = this.engine.journal.reserveEffect(lease, effectId, "delegate_task", args)
     if (effect.status === "uncertain")
       throw new Error("Dispatch outcome uncertain; observe and reconcile the original request before further work")
     if (effect.status === "reconciled-absent")
@@ -274,6 +434,25 @@ export class T3Coordinator {
     if (effect.status === "prepared") {
       if (this.engine.control(lease.projectId).mode !== "running") throw new Error("Project is paused or frozen")
       if (Date.now() >= this.engine.policy.deadline) throw new Error("Project time budget exhausted")
+      // Recheck expiring protected evidence after all awaited host work. No host
+      // callback or await occurs between these checks and the fenced send intent.
+      assertGovernance()
+      if (this.config.measuredCapabilities)
+        new T3CapabilityRegistry(
+          this.engine.journal,
+          this.config.measuredCapabilities.artifactRoot,
+          item.source.repository,
+          [...this.engine.personas.keys()]
+        ).assert(lease.projectId, {
+          agentId: persona.definition.id,
+          providerInstanceId: route.providerInstanceId,
+          model: route.model,
+          policyDigest: this.engine.policyDigest
+        })
+      if (this.config.governedSkills)
+        new T3SkillRegistry(this.engine.journal, this.config.governedSkills.artifactRoot, item.source.repository, [
+          ...this.engine.personas.keys()
+        ]).resolve(lease.projectId, skill.content, this.engine.policyDigest)
       this.engine.journal.markEffect(lease, effectId, "prepared", "uncertain")
       receipt = await this.host.invoke("delegate_task", args)
       this.validateDispatch(receipt, route)
@@ -565,6 +744,42 @@ export class T3Coordinator {
             "Retain the original intent. Observe authoritative identity/outcome before recording reconciliation; never blindly replay."
         }))
     }
+  }
+
+  /** Local source context, outside the worker relay; exact captured commit and admitted scope. */
+  sourceContext(
+    projectId: string,
+    workflowId: string,
+    paths: string[],
+    options: { maxBytes?: number; maxFiles?: number } = {}
+  ) {
+    const item = this.engine.get(projectId, workflowId).value
+    return buildCommittedContextPack(
+      {
+        root: item.source.repository,
+        revision: item.source.revision,
+        allowedPaths: item.proposal?.scope ?? item.source.files.map((f) => f.path)
+      },
+      paths,
+      options
+    )
+  }
+  sourceExcerpt(
+    projectId: string,
+    workflowId: string,
+    path: string,
+    options: { startLine?: number; lineCount?: number; maxBytes?: number; byteOffset?: number } = {}
+  ) {
+    const item = this.engine.get(projectId, workflowId).value
+    return readCommittedExcerpt(
+      {
+        root: item.source.repository,
+        revision: item.source.revision,
+        allowedPaths: item.proposal?.scope ?? item.source.files.map((f) => f.path)
+      },
+      path,
+      options
+    )
   }
 
   /** Stable proposal for an operator to save using schedule_task; disabled by default. */

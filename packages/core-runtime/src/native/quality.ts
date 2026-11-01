@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto"
+import { classifyCommittedChange, parseCommittedChanges, proposalRiskReasons } from "@autocode/governance-runtime"
 import {
   artifactScopesOverlap,
   type NativeAssessment,
@@ -259,25 +260,11 @@ export class NativeQualityRuntime {
       candidate.headSha
     )
     if (!raw) throw new Error("Cannot classify empty candidate diff")
-    const fields = raw.split("\0").filter(Boolean)
     const reasons: string[] = []
     const patterns = [...new Set([...nativeHighRiskPaths, ...(this.policy.quality?.highRiskPaths ?? [])])]
-    for (let i = 0; i < fields.length; i += 2) {
-      const meta = fields[i]!,
-        path = fields[i + 1]
-      const match = /^:(\d{6}) (\d{6}) [a-f0-9]+ [a-f0-9]+ ([ADMT])$/.exec(meta)
-      if (!match || !path) throw new Error("Cannot classify candidate diff")
-      if (!w.proposal.allowedPaths.some((root) => nativePathAllowed(path, root)))
-        throw new Error(`Candidate changed files outside admitted scope: ${path}`)
-      for (const rule of patterns)
-        if (nativePathAllowed(path, rule)) reasons.push(`${match[3]} ${path}: protected path rule ${rule}`)
-      if (
-        match[1] !== match[2] &&
-        (match[3] === "M" ||
-          match[3] === "T" ||
-          [match[1], match[2]].some((mode) => mode === "100755" || mode === "120000" || mode === "160000"))
-      )
-        reasons.push(`${match[3]} ${path}: file permissions or type ${match[1]} -> ${match[2]}`)
+    for (const change of parseCommittedChanges(raw)) {
+      if (!w.proposal.allowedPaths.some((root) => nativePathAllowed(change.path, root)))
+        throw new Error(`Candidate changed files outside admitted scope: ${change.path}`)
       const patch = await git(
         candidate.cwd,
         "diff",
@@ -288,41 +275,23 @@ export class NativeQualityRuntime {
         candidate.baseSha,
         candidate.headSha,
         "--",
-        path
+        change.path
       )
-      if (/^[+-](?![+-]).*\b(export|module\.exports|exports\.|public\s|permissions\s*:)/m.test(patch))
-        reasons.push(`${match[3]} ${path}: public contract or permission declaration changed`)
-      // Multi-line contract edits need not repeat an export/public keyword in the patch.
-      // Conservatively protect files declaring a public type, including removed declarations.
-      const objects = meta.split(" ")
+      const contents: string[] = []
       for (const [mode, oid] of [
-        [match[1], objects[2]],
-        [match[2], objects[3]]
+        [change.oldMode, change.oldObject],
+        [change.newMode, change.newObject]
       ]) {
-        if (!oid || !mode?.startsWith("100")) continue
-        const content = await git(candidate.cwd, "cat-file", "blob", oid)
-        if (
-          /\bexport\s+(?:declare\s+)?(?:interface|type|class)\b|\bpublic\s+(?:interface|class|enum)\b/.test(content)
-        ) {
-          reasons.push(`${match[3]} ${path}: file declares a public type contract`)
-          break
-        }
-        if (/^#!/.test(content)) {
-          reasons.push(`${match[3]} ${path}: executable script content`)
-          break
-        }
+        if (mode!.startsWith("100")) contents.push(await git(candidate.cwd, "cat-file", "blob", oid!))
       }
+      reasons.push(...classifyCommittedChange(change, patch, contents, patterns))
     }
-    if (w.proposal.quality?.risk === "high")
-      reasons.push("Proposal declares high risk (cannot be downgraded by candidate hints)")
-    if (
-      /authenticat|permission|sensitive.data|migration|public.contract|deploy/i.test(
+    reasons.push(
+      ...proposalRiskReasons(
+        w.proposal.quality?.risk,
         [w.proposal.quality?.problem, w.proposal.quality?.approach, ...w.proposal.acceptance].join(" ")
       )
     )
-      reasons.push(
-        "Design text indicates authentication, permissions, sensitive data, migration, public contract or deployment risk"
-      )
     const previous = w.riskAssessment
     const risk = reasons.length || w.proposal.quality?.risk === "high" ? "high" : "routine"
     w.riskAssessment = {

@@ -305,3 +305,152 @@ GitHub release, changed-feature harness qualification or protected acceptance is
 established. The archive parser also verifies Git blob identities from actual
 contents. All twelve acceptance criteria still require downstream independent
 exact-candidate review and the qualified protected adapter/archive checks.
+
+## Shared governance and local T3 contracts (cycle 2)
+
+`@autocode/governance-runtime` exports storage-neutral context, committed-change
+risk/coverage, budget arithmetic, resolution dedupe, measured capabilities, skill
+validation/bundles, mode decisions, health decoding and notification quiet policy.
+Native compatibility adapters and T3 consume this public package. Workers receive
+no additional relay tools.
+
+New candidate acceptance requires trusted-owner `candidatePolicy` configuration:
+`{ version: 1, authorityDigest, rules: [{ id, paths?, verifierPolicyDigest }],
+exemptions: [{ id, paths, envelopeDigest, rationale }] }`. Rule paths use shared
+path matching. All raw added/deleted/type/mode endpoints need coverage. Exemptions
+bind exact paths and the whole candidate envelope. Changes to head/base/tree,
+scope/proposal/attempt/authority/policy invalidate prior approval. The host collects
+raw no-renames changes and actual risk independently. High risk requires independent
+post-implementation design over the exact head, even when preliminary design
+existed. Protected verification, review and publication recheck coverage. Repair
+invalidates design, coverage, verification and review. Existing unbound records
+acquire no authority by being reopened.
+
+Optional reviewed `budgetPolicy` uses the domain BudgetPolicy schema with project,
+day, workflow and attempt caps, estimates and unknown-usage handling. Assignment,
+dispatch intent and all four ledger windows commit in one fenced synchronous
+transaction. Partial/unknown units remain reserved, conflicting retries fail, and
+full actual overruns remain debt. No host cost is inferred from worker text. A
+trusted host imports protected measurements through `T3UsageImporter`, binding project, workflow, attempt, terminal assignment, provider, model, revision and policy. Cumulative measured units cannot change and unmeasured units stay held; task
+completion alone records unknown usage. Existing estimated quotas also apply.
+
+Coordinator dispatch requires an authenticated, retained `approveT3DispatchPolicy` decision for the current policy digest. Governed mode requires budget,
+`measuredCapabilities: { artifactRoot }`, `governedSkills: { artifactRoot }` and
+`governance: { mode, artifactRoot, target }` configuration and enforces
+reviewed dispatch gates. The owner must register provider/model/agent/policy/dataset
+measurements, approve requirements, bootstrap a skill and independently approve a
+mode through exported local APIs. There is no fallback or load-based downshift.
+Optional `measuredCapabilities.coderTiers: true` requires independently reviewed
+simple/routine/very-complex pools partitioning the authorized implementation role.
+Public domain routing raises complex scopes or repeated repair, never downshifts
+for load. Persona selection uses current-policy independently verified/reviewed candidate outcome counts, reviewed quota weights and bounded exploration. Eligibility and role independence filter candidates first. Scores express preferences rather than measured model efficacy. Compatibility mode requires its own explicit authenticated review; omitted configuration grants no dispatch authority.
+
+Protected artifacts require a private owned canonical directory outside candidate
+source, bounded private regular files and exact SHA-256. Human adapters are
+in-process authenticated host callbacks, never worker-supplied operator strings. Each callback receives an exact action/project/workflow/source/policy/payload/state challenge with nonce and 60-second expiry. The host must return that identical challenge. Authentication and protected artifact reads occur before the SQLite write transaction; the fenced commit revalidates state, read versions, absence and list phantoms. Replay, expiry and concurrent changes fail closed.
+Skill changes need protected benchmark and injection evaluations bound to baseline,
+candidate, policy and both datasets, then independent promotion. Rollback needs
+prior approval under current policy and a fresh human decision. Controlled scores
+do not measure live efficacy. Application mode approvals bind scope, target,
+artifact, known-good identity, rollback compatibility, forward-only intent and reviewed minimum/maximum observation durations and maximum age. Every consuming gate compares the current scope and target and revalidates observation timestamps and artifact bytes. Incompatible rollback requires explicit forward-only authorization. Application-release needs live staging evidence and an explicit production
+target. Deployment/rollback execution remain disabled. Port publication is separate.
+
+`T3Memory` stores bounded privacy-filtered expiring role lessons in the private
+journal with actual independently reviewed completed/deployed/retained application
+provenance, exact-content human promotion, supersession and source invalidation.
+The host must import a pinned signed receipt chain for completion, protected verification, independent review, actual deployment and healthy retention. Every receipt binds project, source, workflow/attempt, revision/tree/policy, predecessor, artifact hash and expiry; completion, verification and review use distinct authority keys. Protected JSON alone cannot provide authority. Prereleases and
+model completions do not qualify. No private memory is imported or actual lesson
+promoted by this implementation.
+
+`T3OperatorInbox` implements local incidents/outbox, quiet hours, urgent policy,
+dedupe, reminders, resolution/reopen and independent acknowledgement. Question/intake
+records and answers bind current workflow, attempt, policy and task prompt. They
+never resume work, grant tools or bypass budget/review. Answers to expired or obsolete bindings retain explicit expired/stale dispositions without executing an action. Delivery and host question
+wake adapters remain unconfigured; no messages are sent.
+
+Read-only commands after building, using an operator-owned private configuration:
+
+```sh
+node scripts/t3-coordinator.mjs context --config /absolute/private/config.json --workflow WORKFLOW
+node scripts/t3-coordinator.mjs excerpt --config /absolute/private/config.json --workflow WORKFLOW --path packages/module.ts --start-line 1 --line-count 100 --max-bytes 8192
+node scripts/t3-coordinator.mjs outcomes --config /absolute/private/config.json
+node scripts/t3-coordinator.mjs budget --config /absolute/private/config.json
+node scripts/t3-coordinator.mjs inbox --config /absolute/private/config.json
+```
+
+Context uses exact committed regular UTF-8 source, omission/continuation metadata,
+byte/file/line limits, literal-import and filename test heuristics, and per-process
+Git replacement-ref isolation. Planner snapshots freeze current control, usage,
+workflow scope/proposal collisions and publication reservations independently of
+cycle1 Done. Large snapshots retain all workflows, effects and publication reservations in private content-addressed read-only UTF-8 artifacts with hashes, counts and complete-read instructions (32 MiB maximum). Outcomes use immutable T3 admission cohorts and workflow/budget semantic events, aggregate cumulative actual usage once per reservation, and retain partial units, unknown cost and missing history.
+Unknown cost/usage, application deployment and retention remain explicit. Quota
+weights are preferences, not measurements.
+
+Only settled sends-disabled publication with retained original sender termination/
+custody and every remote operation actually confirmed can enter `published`.
+Disabled-unsent settlement cannot qualify. Published work releases capacity without
+becoming Done. Actual later merge/closure can mark Done without reacquiring slots
+or refunding quotas. The trusted owner must call `retainCustody` and
+`recordPublished`; this source support does not claim actual execution. See the
+feature matrix for remaining partial integration and qualification work.
+
+### Bounded successor: complete usage history and committed material identity
+
+The successor carries the full 64-path unpublished delta from rejected
+`5ad2e4ea4eaa778fae62a7c4dbb145f409347bbc` against accepted baseline
+`9b37679a7a8219cb9b48d26da7d7747a8f619b01`. Reuse preserves its prior fixes;
+it does not accept that predecessor or reuse its passing gates. Its rejected
+workflow remains exhausted at counter3/max2. The original frozen run is unchanged.
+
+First admission selects a reporting cohort in `[from,to)`. For those workflows,
+`evaluation/src/t3-outcomes.ts` folds the full project-filtered reservation and
+cumulative settlement history through `asOf`, including research/planner usage
+before admission and before `from`. Lifecycle outcomes retain their admission
+boundary. Missing history and unmeasured units stay unknown; complete implementer
+usage cannot hide unresolved research/planner holds. Reports never infer billing
+from estimates or map publication into deployment/retention.
+
+`material-evidence.ts` defines version1 material selection: all captured regular
+files in the literal proposal scopes, plus fixed root inputs `AGENTS.md`,
+`package.json`, `pnpm-lock.yaml`, `pnpm-workspace.yaml`, `tsconfig.base.json` when
+present. Scope names and the fixed input list also bind absent/deleted inputs.
+Paths, modes and SHA-256 of actual committed bytes determine material equality.
+The source manifest, revision and current policy remain separate provenance.
+Omitted, empty, reordered and correctly supplied `evidenceHashes`, and equivalent
+inspected subsets, cannot change that equality. Supplied hashes must match captured
+regular bytes, including assertions outside the selected scope. External evidence
+claims are unsupported by this import API and cannot authorize reopening.
+
+Selection fails closed above 2048 selected files, 1 MiB per blob or 16 MiB total
+selected/asserted bytes, or on nonregular selected entries. Git reads disable
+replacement objects per subprocess. Research import derives and stores the record
+before taking the writer lock. Admission independently rederives current and
+matching historical material, including legacy records without version1 evidence;
+unavailable historical objects or inconsistent stored identities block admission.
+At most 128 matching histories can be authenticated automatically; larger histories
+require operator review. The fenced commit revalidates the entire project record
+set, ownership, control/deadline and override expiry. Pending proposals cannot mask
+an authoritative resolution; newest authoritative reversal and fresh authenticated
+overrides retain their existing semantics. Bounded duplicate decisions retain their
+truncation flag.
+
+`tests/t3-coordinator.test.ts` exercises actual retained, bound research/planner
+completion import, forged assertions, all equivalent representations, protected
+usage import, normal pre-admission holds and changing report cutoffs.
+`tests/t3-workflow.test.ts` covers changed/unchanged committed material, legacy
+rederivation, restart, rollback, override expiry, reversal and a competing writer
+changing state during preflight. These are controlled development fixtures, not an
+independent protected harness qualification or actual host acceptance receipt.
+Fresh exact-candidate design/coverage, clean-SHA CI, protected qualification and
+execution/cleanup, independent all17-criterion review and release readiness remain
+required. Cycle3 actual-input wakes/questions/recovery and cycle4 portable
+installation/operator/UI/final actual E2E remain pending; automatic rebase stays
+deferred. No new release, deployment, memory promotion or Done is established.
+
+Local negative controls ran the two coordinator boundary regressions against the
+exact rejected5ad workflow/outcome blobs and restored successor source afterward.
+Both failed at the intended assertions: pre-admission reservations were omitted
+(0 instead of 2), and a forged committed hash was accepted. This demonstrates
+fixture sensitivity only; independent immutable protected qualification remains
+required. The local diagnostic is retained in Git metadata as
+`agent-ci/successor-negative-controls.log`, outside source/export artifacts.

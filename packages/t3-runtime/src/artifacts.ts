@@ -1,11 +1,13 @@
 import { execFileSync } from "node:child_process"
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { dirname, isAbsolute, join } from "node:path"
+import { classifyCommittedChange, parseCommittedChanges } from "@autocode/governance-runtime"
 import { type DockerSandboxReceipt, executeDockerSandboxedCommand } from "@openclaw/os-adapters"
+import { assertVerificationCoverage } from "./authorization.js"
 import type { T3Journal, T3Lease } from "./journal.js"
 import { digest } from "./personas.js"
 import { assertT3CurrentSource, assertT3Source, captureT3Source, type T3Source } from "./source.js"
-import type { T3Candidate, T3Verification } from "./workflow.js"
+import type { T3Candidate, T3Verification, T3WorkflowEngine } from "./workflow.js"
 
 function git(repository: string, args: string[], buffer = 16 * 1024 * 1024): Buffer {
   return execFileSync("git", ["--no-optional-locks", "-C", repository, ...args], {
@@ -43,21 +45,58 @@ export function collectT3Candidate(
   const candidate = captureT3Source(worktree, expectedRevision)
   assertT3CurrentSource(candidate)
   git(worktree, ["merge-base", "--is-ancestor", source.revision, expectedRevision])
-  const changedPaths = git(worktree, [
-    "diff",
-    "--no-ext-diff",
-    "--no-textconv",
-    "--name-only",
-    "-z",
-    source.revision,
-    expectedRevision,
-    "--"
-  ])
-    .toString()
-    .split("\0")
-    .filter(Boolean)
-  if (!changedPaths.length) throw new Error("Implementation has no committed changes")
-  return { revision: expectedRevision, treeDigest: treeDigest(candidate), changedPaths, implementationTaskId }
+  const raw = new TextDecoder("utf-8", { fatal: true }).decode(
+    git(worktree, [
+      "diff",
+      "--no-ext-diff",
+      "--no-textconv",
+      "--no-renames",
+      "--raw",
+      "--no-abbrev",
+      "-z",
+      source.revision,
+      expectedRevision,
+      "--"
+    ])
+  )
+  const changes = parseCommittedChanges(raw)
+  const riskReasons = changes.flatMap((change) => {
+    const patch = git(worktree, [
+      "diff",
+      "--no-ext-diff",
+      "--no-textconv",
+      "--no-renames",
+      "--unified=0",
+      source.revision,
+      expectedRevision,
+      "--",
+      change.path
+    ]).toString("utf8")
+    const contents = (
+      [
+        [change.oldMode, change.oldObject],
+        [change.newMode, change.newObject]
+      ] as const
+    )
+      .filter(([mode]) => mode.startsWith("100"))
+      .map(([, oid]) => git(worktree, ["cat-file", "blob", oid]).toString("utf8"))
+    return classifyCommittedChange(change, patch, contents)
+  })
+  return {
+    revision: expectedRevision,
+    treeDigest: treeDigest(candidate),
+    changedPaths: changes.map((change) => change.path),
+    implementationTaskId,
+    committed: {
+      base: source.revision,
+      tree: git(worktree, ["rev-parse", `${expectedRevision}^{tree}`])
+        .toString()
+        .trim(),
+      changes,
+      changesDigest: digest(raw),
+      riskReasons
+    }
+  }
 }
 
 export interface T3VerifierPolicy {
@@ -83,6 +122,9 @@ export async function verifyT3Candidate(input: {
   candidate: T3Candidate
   policy: T3VerifierPolicy
   privateRoot: string
+  /** Required for successful execution; invalid legacy calls fail closed. */
+  engine?: T3WorkflowEngine
+  workflowId?: string
   signal?: AbortSignal
 }): Promise<T3VerifierResult> {
   const { journal, lease, assignmentId, source, candidate, privateRoot } = input
@@ -118,11 +160,28 @@ export async function verifyT3Candidate(input: {
   if (snapshot.files.length > 20_000) throw new Error("Verifier source export exceeds file count budget")
   if (snapshot.files.some((file) => !["100644", "100755"].includes(file.mode)))
     throw new Error("Verifier cannot safely export symlinks or submodules; explicit support required")
+  if (!input.engine || input.engine.journal !== journal || !input.workflowId)
+    throw new Error("Current workflow authorization required for protected verification")
+  const workflow = input.engine.get(lease.projectId, input.workflowId).value
+  if (
+    digest(workflow.candidate) !== digest(candidate) ||
+    workflow.phase !== "verification" ||
+    !workflow.assignments.some(
+      (a) => a.id === assignmentId && a.role === "verification" && a.revision === candidate.revision
+    )
+  )
+    throw new Error("Protected verification assignment changed")
+  input.engine.assertPolicy(workflow)
+  assertVerificationCoverage(workflow, input.engine.candidatePolicy, digest(policy))
+  const authorizationDigest = workflow.authorization!.envelopeDigest
+  const coverageDigest = workflow.authorization!.coverage!.digest
   const effectId = `verify:${assignmentId}`
   const effect = journal.reserveEffect(lease, effectId, "protected_verification", {
     source: source.digest,
     candidate,
-    policy
+    policy,
+    authorizationDigest,
+    coverageDigest
   })
   if (effect.status !== "prepared")
     throw new Error("Verification already attempted; reconcile retained container/evidence before a new attempt")
@@ -179,7 +238,17 @@ export async function verifyT3Candidate(input: {
       !Number.isInteger(receipt.containerExitCode)
     )
       throw new Error("Protected verification has unresolved runtime custody; reconcile before retry")
+    const current = input.engine.get(lease.projectId, input.workflowId).value
+    input.engine.assertPolicy(current)
+    assertVerificationCoverage(current, input.engine.candidatePolicy, digest(policy))
+    if (
+      current.authorization!.envelopeDigest !== authorizationDigest ||
+      current.authorization!.coverage!.digest !== coverageDigest
+    )
+      throw new Error("Verification authorization changed during execution")
     const evidence: T3Verification = {
+      authorizationDigest,
+      coverageDigest,
       revision: candidate.revision,
       treeDigest: candidate.treeDigest,
       policyDigest: digest(policy),

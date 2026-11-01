@@ -116,6 +116,9 @@ importers:
 
   packages/core-runtime:
     dependencies:
+      '@autocode/governance-runtime':
+        specifier: workspace:*
+        version: link:../governance-runtime
       '@openclaw/audit-runtime':
         specifier: workspace:*
         version: link:../audit-runtime
@@ -185,6 +188,12 @@ importers:
         specifier: workspace:*
         version: link:../telemetry
 
+  packages/governance-runtime:
+    dependencies:
+      '@openclaw/domain':
+        specifier: workspace:*
+        version: link:../domain
+
   packages/memory-runtime:
     dependencies:
       '@openclaw/audit-runtime':
@@ -224,9 +233,18 @@ importers:
 
   packages/t3-runtime:
     dependencies:
+      '@autocode/governance-runtime':
+        specifier: workspace:*
+        version: link:../governance-runtime
       '@openclaw/domain':
         specifier: workspace:*
         version: link:../domain
+      '@openclaw/evaluation':
+        specifier: workspace:*
+        version: link:../evaluation
+      '@openclaw/memory-runtime':
+        specifier: workspace:*
+        version: link:../memory-runtime
       '@openclaw/os-adapters':
         specifier: workspace:*
         version: link:../os-adapters

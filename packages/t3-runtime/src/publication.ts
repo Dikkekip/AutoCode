@@ -413,6 +413,55 @@ function assertSettlement(journal: T3Journal, r: T3PublicationReservation): void
   }
 }
 
+/** Success is stronger than settlement: every planned operation was sent and confirmed. */
+export function assertT3Published(
+  journal: T3Journal,
+  projectId: string,
+  planDigest: string,
+  workflow: T3Workflow
+): T3PublicationReservation {
+  publicationReservations(journal, projectId)
+  const r = journal.read<T3PublicationReservation>(projectId, "publication", planDigest)?.value
+  if (
+    !r ||
+    r.state !== "settled" ||
+    !r.sendsDisabled ||
+    r.identity.workflowId !== workflow.id ||
+    r.identity.revision !== workflow.candidate?.revision ||
+    r.identity.treeDigest !== workflow.candidate.treeDigest ||
+    r.identity.workflowPolicyDigest !== workflow.policyDigest
+  )
+    throw new Error("Settled exact-candidate publication required")
+  assertSettlement(journal, r)
+  const custody = journal.read<{ attestation: T3PublicationAttestation; publicKey: string; validatedAt: number }>(
+    projectId,
+    "publication-custody",
+    planDigest
+  )?.value
+  if (
+    !custody ||
+    digest(custody.attestation) !== r.identity.evidenceDigest ||
+    custody.attestation.body.workflowId !== workflow.id ||
+    custody.attestation.body.revision !== r.identity.revision ||
+    custody.attestation.body.treeDigest !== r.identity.treeDigest ||
+    !verify(
+      null,
+      Buffer.from(digest(custody.attestation.body)),
+      custody.publicKey,
+      Buffer.from(custody.attestation.signature, "base64")
+    )
+  )
+    throw new Error("Retained trusted owner custody required for published disposition")
+  for (let n = 0; n < r.identity.operations.length; n++) {
+    const sender = r.senders[String(n)]
+    if (r.dispositions[String(n)] !== "observed" || !sender?.terminal || !sender.termination)
+      throw new Error("Disabled-unsent settlement is not published success")
+    assertTermination(sender.invocation, sender.termination)
+    assertObservation(r, r.observation!, n)
+  }
+  return r
+}
+
 /** Signed content-addressed owner custody. The key is supplied in-process by the established owner,
  * never from a worker, CLI receipt path, repository or packet. No signing key is distributed here. */
 export interface T3PublicationAttestation {
@@ -582,7 +631,14 @@ export function validatePublicationCustody(
     effect?.projectId !== projectId ||
     effect.status !== "confirmed" ||
     effect.tool !== "protected_verification" ||
-    digest(effect.arguments) !== digest({ source: w.source.digest, candidate: c, policy: retained?.policy }) ||
+    digest(effect.arguments) !==
+      digest({
+        source: w.source.digest,
+        candidate: c,
+        policy: retained?.policy,
+        authorizationDigest: w.authorization?.envelopeDigest,
+        coverageDigest: w.authorization?.coverage?.digest
+      }) ||
     digest(effect.result?.evidence) !== digest(w.verification) ||
     !receipt ||
     digest(receipt) !== w.verification.receiptDigest ||
@@ -656,12 +712,54 @@ export class T3Publication {
     private readonly clock = Date.now
   ) {}
 
+  /** The established owner supplies its protected trust key in-process, never from worker JSON. */
+  retainCustody(
+    lease: T3Lease,
+    planDigest: string,
+    attestation: T3PublicationAttestation,
+    trustedPublicKey: string
+  ): void {
+    this.engine.journal.transaction(lease, () => {
+      const plan = this.get(lease.projectId, planDigest)
+      const evidenceDigest = validatePublicationCustody(
+        this.engine,
+        lease.projectId,
+        plan.identity.workflowId,
+        attestation,
+        trustedPublicKey,
+        this.clock()
+      )
+      if (
+        evidenceDigest !== plan.identity.evidenceDigest ||
+        attestation.body.exportPolicyDigest !== plan.identity.exportPolicyDigest
+      )
+        throw new Error("Publication custody does not bind immutable plan")
+      const row = this.engine.journal.read<{ attestation: T3PublicationAttestation; publicKey: string }>(
+        lease.projectId,
+        "publication-custody",
+        planDigest
+      )
+      if (row) {
+        if (digest(row.value.attestation) !== evidenceDigest || row.value.publicKey !== trustedPublicKey)
+          throw new Error("Retained publication custody changed")
+        return
+      }
+      this.engine.journal.write(
+        "publication-custody",
+        planDigest,
+        { attestation, publicKey: trustedPublicKey, validatedAt: this.clock() },
+        0
+      )
+    })
+  }
+
   prepare(lease: T3Lease, identity: T3PublicationIdentity): string {
     validateIdentity(identity)
     return this.engine.journal.transaction(lease, () => {
       this.gate(lease)
       publicationReservations(this.engine.journal, lease.projectId)
       const w = this.engine.get(lease.projectId, identity.workflowId).value
+      this.engine.assertAccepted(w, identity.revision)
       if (
         identity.projectId !== lease.projectId ||
         w.phase !== "ready" ||

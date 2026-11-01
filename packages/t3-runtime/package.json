@@ -12,6 +12,9 @@
   "dependencies": {
     "@openclaw/domain": "workspace:*",
     "@openclaw/os-adapters": "workspace:*",
-    "@openclaw/project-profiles": "workspace:*"
+    "@openclaw/project-profiles": "workspace:*",
+    "@autocode/governance-runtime": "workspace:*",
+    "@openclaw/evaluation": "workspace:*",
+    "@openclaw/memory-runtime": "workspace:*"
   }
 }

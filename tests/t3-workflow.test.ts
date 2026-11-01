@@ -1,11 +1,16 @@
 import { execFileSync } from "node:child_process"
+import { createHash } from "node:crypto"
 import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import {
+  assertCandidateAuthorization,
   assertT3CurrentSource,
+  assertVerificationCoverage,
+  candidateAuthorization,
   captureT3Source,
   digest,
+  protectedCoverage,
   publicationMetadata,
   publicationOperations,
   readT3SourceFile,
@@ -19,10 +24,13 @@ import {
   T3WorkflowEngine
 } from "@autocode/t3-runtime"
 import { loadProjectProfile } from "@openclaw/project-profiles"
-import { afterEach, describe, expect, it } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
+
+import * as sourceModule from "../packages/t3-runtime/src/source.js"
 
 const cleanups: Array<() => void> = []
 afterEach(() => {
+  vi.restoreAllMocks()
   for (const cleanup of cleanups.splice(0).reverse()) cleanup()
 })
 
@@ -62,7 +70,13 @@ function fixture(overrides: Partial<T3Policy> = {}) {
   const journal = new T3Journal(path)
   cleanups.push(() => journal.close())
   const lease = journal.acquire("fixture")!
-  const engine = new T3WorkflowEngine(journal, policy, personas)
+  const candidatePolicy = {
+    version: 1 as const,
+    authorityDigest: digest("protected fixture authority"),
+    rules: [{ id: "fixture", verifierPolicyDigest: "d".repeat(64) }],
+    exemptions: []
+  }
+  const engine = new T3WorkflowEngine(journal, policy, personas, Date.now, candidatePolicy)
   let sequence = 0
   function completed(id: string, role: T3Role, personaId = policy.rolePersonas[role][0]!) {
     const workflow = engine.get(lease.projectId, id).value
@@ -73,7 +87,7 @@ function fixture(overrides: Partial<T3Policy> = {}) {
       personaDigest: personas.find((p) => p.definition.id === personaId)!.digest,
       promptDigest: digest({ id, role, sequence }),
       providerInstanceId: "fixture-provider",
-      revision: workflow.candidate?.revision ?? source.revision
+      revision: workflow.candidate?.revision ?? workflow.source.revision
     }
     engine.prepareAssignment(lease, id, assignment, 100)
     const taskId = `task-${sequence}`
@@ -116,12 +130,32 @@ function fixture(overrides: Partial<T3Policy> = {}) {
       revision,
       treeDigest: "c".repeat(64),
       changedPaths: ["code.ts"],
-      implementationTaskId: taskId
+      implementationTaskId: taskId,
+      committed: {
+        base: source.revision,
+        tree: "a".repeat(40),
+        changes: [
+          {
+            path: "code.ts",
+            status: "M",
+            oldMode: "100644",
+            newMode: "100644",
+            oldObject: "a".repeat(40),
+            newObject: "b".repeat(40)
+          }
+        ],
+        changesDigest: digest(revision),
+        riskReasons: []
+      }
     })
+    if (engine.get(lease.projectId, id).value.phase === "design")
+      engine.design(lease, id, completed(id, "design"), true, "Exact candidate fixture design")
   }
   function verify(id: string, passed = true) {
     const item = engine.get(lease.projectId, id).value
     engine.recordVerification(lease, id, completed(id, "verification"), {
+      authorizationDigest: item.authorization!.envelopeDigest,
+      coverageDigest: item.authorization!.coverage!.digest,
       revision: item.candidate!.revision,
       treeDigest: item.candidate!.treeDigest,
       passed,
@@ -136,6 +170,7 @@ function fixture(overrides: Partial<T3Policy> = {}) {
     source,
     git,
     policy,
+    candidatePolicy,
     personas,
     path,
     journal,
@@ -218,6 +253,8 @@ describe("T3 persona policy workflow", () => {
     const verification = f.completed("one", "verification")
     expect(() =>
       f.engine.recordVerification(f.lease, "one", verification, {
+        authorizationDigest: f.engine.get("fixture", "one").value.authorization!.envelopeDigest,
+        coverageDigest: f.engine.get("fixture", "one").value.authorization!.coverage!.digest,
         revision: "f".repeat(40),
         treeDigest: "c".repeat(64),
         passed: true,
@@ -227,6 +264,8 @@ describe("T3 persona policy workflow", () => {
       })
     ).toThrow("exact candidate")
     f.engine.recordVerification(f.lease, "one", verification, {
+      authorizationDigest: f.engine.get("fixture", "one").value.authorization!.envelopeDigest,
+      coverageDigest: f.engine.get("fixture", "one").value.authorization!.coverage!.digest,
       revision: "b".repeat(40),
       treeDigest: "c".repeat(64),
       passed: true,
@@ -382,7 +421,7 @@ describe("T3 persona policy workflow", () => {
     f.journal.release(f.lease)
     const restarted = new T3Journal(f.path)
     cleanups.push(() => restarted.close())
-    const engine = new T3WorkflowEngine(restarted, f.policy, f.personas)
+    const engine = new T3WorkflowEngine(restarted, f.policy, f.personas, Date.now, f.candidatePolicy)
     const lease = restarted.acquire("fixture")!
     expect(engine.control("fixture")).toMatchObject({ mode: "frozen", reason: "Operator stop" })
     expect(engine.get("fixture", "one").value.phase).toBe("implementation")
@@ -520,7 +559,7 @@ describe("publication reservations in ordinary lifecycle", () => {
     const j = new T3Journal(f.path)
     cleanups.push(() => j.close())
     const lease = j.acquire("fixture")!,
-      engine = new T3WorkflowEngine(j, f.policy, f.personas)
+      engine = new T3WorkflowEngine(j, f.policy, f.personas, Date.now, f.candidatePolicy)
     expect(new T3Publication(engine).get("fixture", plan).state).toBe("open")
     // Use fixture helpers after releasing restarted owner; admission must count terminal reservation.
     j.release(lease)
@@ -562,4 +601,284 @@ describe("publication reservations in ordinary lifecycle", () => {
     )
     expect(f.journal.read<any>("fixture", "publication", plan)!.value.state).toBe("open")
   })
+})
+
+describe("T3 candidate-bound coverage and design", () => {
+  it("requires current per-path rule execution or an exact candidate exemption", () => {
+    const f = fixture()
+    f.admit("coverage")
+    f.candidate("coverage")
+    const w = f.engine.get(f.lease.projectId, "coverage").value
+    assertCandidateAuthorization(w, f.candidatePolicy)
+    expect(() => assertVerificationCoverage(w, f.candidatePolicy, digest("wrong verifier"))).toThrow("does not execute")
+    for (const mutate of [
+      (x: typeof w) => {
+        x.candidate!.revision = "e".repeat(40)
+      },
+      (x: typeof w) => {
+        x.proposal!.acceptance.push("new contract")
+      },
+      (x: typeof w) => {
+        x.repairs++
+      },
+      (x: typeof w) => {
+        x.candidate!.committed!.changesDigest = digest("new raw diff")
+      }
+    ]) {
+      const changed = structuredClone(w)
+      mutate(changed)
+      expect(() => assertCandidateAuthorization(changed, f.candidatePolicy)).toThrow("Current candidate")
+    }
+    expect(() =>
+      assertCandidateAuthorization(w, { ...f.candidatePolicy, authorityDigest: digest("new authority") })
+    ).toThrow("Current candidate")
+    const policy = {
+      ...f.candidatePolicy,
+      rules: [],
+      exemptions: [] as Array<{ id: string; paths: string[]; envelopeDigest: string; rationale: string }>
+    }
+    const a = candidateAuthorization(w, w.candidate!, policy)
+    expect(protectedCoverage(a, w.candidate!, policy).uncoveredPaths).toEqual(["code.ts"])
+    policy.exemptions = [
+      {
+        id: "exact",
+        paths: ["code.ts"],
+        envelopeDigest: a.envelopeDigest,
+        rationale: "Independent narrow fixture exception"
+      }
+    ]
+    expect(protectedCoverage(a, w.candidate!, policy).uncoveredPaths).toEqual([])
+    const changed = structuredClone(w)
+    changed.candidate!.revision = "f".repeat(40)
+    const next = candidateAuthorization(changed, changed.candidate!, policy)
+    expect(protectedCoverage(next, changed.candidate!, policy).uncoveredPaths).toEqual(["code.ts"])
+  })
+  it("requires exact post-implementation design and invalidates it on repair", () => {
+    const f = fixture()
+    f.admit("risk")
+    f.candidate("risk")
+    const w = f.engine.get(f.lease.projectId, "risk").value
+    w.candidate!.committed!.riskReasons = ["deleted exported type"]
+    w.authorization = candidateAuthorization(w, w.candidate!, f.candidatePolicy)
+    w.authorization.coverage = protectedCoverage(w.authorization, w.candidate!, f.candidatePolicy)
+    expect(() => assertCandidateAuthorization(w, f.candidatePolicy)).toThrow("Exact-candidate")
+    w.authorization.design = { assignmentId: "not-completed", envelopeDigest: w.authorization.envelopeDigest }
+    expect(() => assertCandidateAuthorization(w, f.candidatePolicy)).toThrow("Exact-candidate")
+    const designer = {
+      ...w.assignments[0]!,
+      id: "designer",
+      role: "design" as const,
+      revision: w.candidate!.revision,
+      status: "completed" as const,
+      resultApplied: true
+    }
+    w.assignments.push(designer)
+    w.authorization.design = { assignmentId: designer.id, envelopeDigest: w.authorization.envelopeDigest }
+    assertCandidateAuthorization(w, f.candidatePolicy)
+    designer.revision = "e".repeat(40)
+    expect(() => assertCandidateAuthorization(w, f.candidatePolicy)).toThrow("Exact-candidate")
+  })
+})
+
+it("preserves independent negative selection outcomes through repair and engine restart", () => {
+  const f = fixture()
+  f.admit("selection")
+  f.candidate("selection")
+  f.verify("selection")
+  const review = (accepted: boolean) =>
+    f.engine.recordReview(f.lease, "selection", f.completed("selection", "review"), {
+      revision: f.engine.get("fixture", "selection").value.candidate!.revision,
+      accepted,
+      findings: accepted ? [] : ["Rejected exact implementation"],
+      criteria: [
+        { criterion: "Expected behavior is verified", passed: accepted, evidence: "Independent fixture assessment" }
+      ]
+    })
+  review(false)
+  expect(f.engine.personaSelection("fixture", "implementation").ranked[0]).toMatchObject({
+    observations: 1,
+    accepted: 0
+  })
+  f.candidate("selection", "f".repeat(40))
+  f.verify("selection")
+  review(true)
+  const restarted = new T3WorkflowEngine(f.journal, f.policy, f.personas, Date.now, f.candidatePolicy)
+  expect(restarted.personaSelection("fixture", "implementation").ranked[0]).toMatchObject({
+    observations: 2,
+    accepted: 1
+  })
+  const planner = f.proposal("rejected-research")
+  f.engine.plan(
+    f.lease,
+    "rejected-research",
+    planner,
+    "reject",
+    "Independent negative admission outcome",
+    f.source.digest
+  )
+  expect(
+    restarted.personaSelection("fixture", "research").ranked.find((p) => p.id === "backend-engineer")
+  ).toMatchObject({ observations: 2, accepted: 1 })
+  expect(() =>
+    restarted.personaSelection("fixture", "review", ["backend-engineer"], f.engine.get("fixture", "selection").value)
+  ).toThrow("independent")
+  const otherPolicy = new T3WorkflowEngine(
+    f.journal,
+    { ...f.policy, goal: "Different reviewed policy" },
+    f.personas,
+    Date.now,
+    f.candidatePolicy
+  )
+  expect(otherPolicy.personaSelection("fixture", "implementation").ranked[0]).toMatchObject({
+    observations: 0,
+    accepted: 0
+  })
+  f.journal.transaction(f.lease, () => {
+    const row = f.engine.get("fixture", "selection")
+    f.journal.write(
+      "workflow",
+      "selection",
+      {
+        ...row.value,
+        assignments: row.value.assignments.map((a) =>
+          a.role === "review" ? { ...a, personaId: "backend-engineer" } : a
+        )
+      },
+      row.version
+    )
+  })
+  expect(restarted.personaSelection("fixture", "implementation").ranked[0]).toMatchObject({
+    observations: 0,
+    accepted: 0
+  })
+})
+
+// Actual engine import/admission controls, rather than a dedupe-helper-only fixture.
+describe("authenticated material evidence at research and planner boundaries", () => {
+  const sha = (content: string) => createHash("sha256").update(content).digest("hex")
+  it("rejects forged assertions atomically and suppresses equivalent representations after restart", () => {
+    const f = fixture()
+    f.admit("resolved", { problem: "same material" })
+    f.engine.cancel(f.lease, "resolved", "authoritative reversal")
+    // A fresh resolution is newer than the reversal. Terminal admitted records are
+    // sufficient historical resolutions; capacity is freed by cancellation.
+    f.admit("latest", { problem: "same material" })
+    f.journal.transaction(f.lease, () => {
+      const row = f.engine.get(f.lease.projectId, "latest")
+      f.journal.write("workflow", "latest", { ...row.value, phase: "published" }, row.version)
+    })
+    const engine = new T3WorkflowEngine(f.journal, f.policy, f.personas, Date.now, f.candidatePolicy)
+    const correct = {
+      "code.ts": sha("export const n = 1\n"),
+      "SKILL.md": sha("Read committed source and retain evidence.\n")
+    }
+    for (const [i, fields] of [
+      {},
+      { evidenceHashes: {} },
+      { evidenceHashes: correct },
+      { evidenceHashes: { "SKILL.md": correct["SKILL.md"], "code.ts": correct["code.ts"] } },
+      { inspectedPaths: ["code.ts"], evidenceHashes: { "code.ts": correct["code.ts"] } }
+    ].entries()) {
+      const id = `equivalent-${i}`
+      const planner = f.proposal(id, { problem: "same material", ...fields })
+      const before = engine.get(f.lease.projectId, id)
+      expect(() => engine.plan(f.lease, id, planner, "admit", "same evidence", f.source.digest)).toThrow("Duplicate")
+      expect(engine.get(f.lease.projectId, id)).toEqual(before)
+      expect(f.journal.read(f.lease.projectId, "dedupe-decision", id)).toBeNull()
+      expect(before.value.materialEvidence!.digest).toBe(
+        engine.get(f.lease.projectId, "latest").value.materialEvidence!.digest
+      )
+    }
+    engine.startResearch(f.lease, "forged", "backend-engineer", f.source)
+    const assignment = f.completed("forged", "research")
+    const before = engine.get(f.lease.projectId, "forged")
+    expect(() =>
+      engine.completeResearch(f.lease, "forged", assignment, {
+        proposal: {
+          ...engine.get(f.lease.projectId, "latest").value.proposal!,
+          evidenceHashes: { "code.ts": "a".repeat(64) }
+        }
+      })
+    ).toThrow("committed bytes")
+    expect(engine.get(f.lease.projectId, "forged")).toEqual(before)
+  })
+
+  it("reopens genuine material changes but not unrelated commits, and derives legacy history independently", () => {
+    const f = fixture()
+    f.admit("old", { problem: "material" })
+    f.journal.transaction(f.lease, () => {
+      const row = f.engine.get(f.lease.projectId, "old")
+      const value = { ...row.value, phase: "published" as const }
+      delete value.materialEvidence // Pre-canonical history: derive from captured bytes.
+      f.journal.write("workflow", "old", value, row.version)
+    })
+    const next = (id: string) => {
+      const source = captureT3Source(f.repository)
+      f.engine.startResearch(f.lease, id, "backend-engineer", source)
+      f.engine.completeResearch(f.lease, id, f.completed(id, "research"), {
+        proposal: { ...f.engine.get(f.lease.projectId, "old").value.proposal!, inspectedPaths: ["code.ts"] }
+      })
+      return { source, planner: f.completed(id, "planner") }
+    }
+    writeFileSync(join(f.repository, "unrelated.txt"), "unrelated\n")
+    f.git("add", ".")
+    f.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--quiet", "-m", "unrelated")
+    const unchanged = next("unchanged")
+    expect(() =>
+      f.engine.plan(f.lease, "unchanged", unchanged.planner, "admit", "same", unchanged.source.digest)
+    ).toThrow("Duplicate")
+    writeFileSync(join(f.repository, "code.ts"), "export const n = 2\n")
+    f.git("add", ".")
+    f.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--quiet", "-m", "material")
+    const changed = next("changed")
+    f.engine.plan(f.lease, "changed", changed.planner, "admit", "new committed bytes", changed.source.digest)
+    expect(f.journal.read(f.lease.projectId, "dedupe-decision", "changed")?.value).toMatchObject({
+      suppress: false,
+      reason: "changed_evidence_or_reversed_resolution"
+    })
+  })
+
+  it("keeps authenticated overrides expiring and honors the newest reversal", () => {
+    const f = fixture()
+    f.admit("old", { problem: "same" })
+    const planner = f.proposal("override", { problem: "same" })
+    let now = Date.now()
+    const engine = new T3WorkflowEngine(f.journal, f.policy, f.personas, () => now, f.candidatePolicy)
+    engine.allowDuplicate(f.lease, "override", now + 100, (binding) => ({
+      binding,
+      operatorId: "human",
+      rationale: "fixture"
+    }))
+    now += 101
+    expect(() => engine.plan(f.lease, "override", planner, "admit", "expired", f.source.digest)).toThrow("Duplicate")
+    engine.cancel(f.lease, "old", "newest authoritative reversal")
+    engine.plan(f.lease, "override", planner, "admit", "reversal", f.source.digest)
+    expect(engine.get(f.lease.projectId, "override").value.admitted).toBe(true)
+  })
+})
+
+it("authenticates planner material outside the writer lock and rejects stale preflight and expiry", () => {
+  const f = fixture()
+  const planner = f.proposal("preflight")
+  const before = f.engine.get(f.lease.projectId, "preflight")
+  const other = new T3Journal(f.path)
+  cleanups.push(() => other.close())
+  const original = sourceModule.hashT3SourceFile
+  const spy = vi.spyOn(sourceModule, "hashT3SourceFile").mockImplementationOnce((source, path) => {
+    // A second connection can take the writer lock during committed blob reads.
+    other.db.exec("BEGIN IMMEDIATE")
+    other.db
+      .prepare("INSERT INTO records(project,kind,id,version,data) VALUES(?,?,?,?,?)")
+      .run(f.lease.projectId, "preflight-control", "changed", 1, "{}")
+    other.db.exec("COMMIT")
+    return original(source, path)
+  })
+  expect(() => f.engine.plan(f.lease, "preflight", planner, "admit", "stale read set", f.source.digest)).toThrow(
+    "changed during material evidence preflight"
+  )
+  expect(f.engine.get(f.lease.projectId, "preflight")).toEqual(before)
+  spy.mockRestore()
+  const expired = new T3WorkflowEngine(f.journal, f.policy, f.personas, () => f.policy.deadline + 1, f.candidatePolicy)
+  expect(() => expired.plan(f.lease, "preflight", planner, "admit", "expired", f.source.digest)).toThrow("time budget")
+  expect(f.engine.get(f.lease.projectId, "preflight")).toEqual(before)
 })

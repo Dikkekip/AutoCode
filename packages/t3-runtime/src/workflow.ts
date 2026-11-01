@@ -1,6 +1,25 @@
+import {
+  type BudgetAmount,
+  type BudgetPolicy,
+  decideResolutionDuplicate,
+  evidencePersonaSelection,
+  problemIdentity
+} from "@autocode/governance-runtime"
+import {
+  assertCandidateAuthorization,
+  assertVerificationCoverage,
+  candidateAuthorization,
+  protectedCoverage,
+  type T3Authorization,
+  type T3CandidatePolicy,
+  type T3CommittedCandidate
+} from "./authorization.js"
+import { T3BudgetLedger } from "./budget.js"
+import { authorizeT3Decision, prepareT3Mutation, type T3HumanAdapter } from "./decisions.js"
 import type { T3Journal, T3Lease, T3Record } from "./journal.js"
+import { deriveT3MaterialEvidence, type T3MaterialEvidence } from "./material-evidence.js"
 import { digest, type T3Persona, type T3Role } from "./personas.js"
-import { publicationReservations } from "./publication.js"
+import { assertT3Published, publicationReservations } from "./publication.js"
 import { assertT3Source, sourcePath, type T3Source } from "./source.js"
 
 export type T3Board =
@@ -12,8 +31,11 @@ export type T3Board =
   | "To Review"
   | "PR approved"
   | "Done"
-export type T3Phase = T3Role | "ready" | "done" | "no-op" | "rejected" | "cancelled"
+export type T3Phase = T3Role | "published" | "ready" | "done" | "no-op" | "rejected" | "cancelled"
 export interface T3Proposal {
+  complexity?: { tier: "simple" | "routine" | "very-complex"; rationale: string }
+  userWorkflow?: string
+  evidenceHashes?: Record<string, string>
   title: string
   problem: string
   goal: string
@@ -32,6 +54,8 @@ export interface T3Assignment {
   personaDigest: string
   promptDigest: string
   providerInstanceId: string
+  /** Absent historical assignments cannot authorize measured model usage. */
+  model?: string
   revision: string
   taskId: string | null
   runId: string | null
@@ -39,12 +63,15 @@ export interface T3Assignment {
   resultApplied: boolean
 }
 export interface T3Candidate {
+  committed?: T3CommittedCandidate
   revision: string
   treeDigest: string
   changedPaths: string[]
   implementationTaskId: string
 }
 export interface T3Verification {
+  authorizationDigest?: string
+  coverageDigest?: string
   revision: string
   treeDigest: string
   policyDigest: string
@@ -94,6 +121,7 @@ export interface T3Review {
 }
 export interface T3Workflow {
   id: string
+  createdAt?: number
   policyDigest: string
   source: T3Source
   research: { inspectedPaths: string[]; conclusion: "proposal" | "no-op"; summary: string } | null
@@ -101,11 +129,14 @@ export interface T3Workflow {
   phase: T3Phase
   board: T3Board
   proposal: T3Proposal | null
+  materialEvidence?: T3MaterialEvidence
   fingerprint: string | null
   assignments: T3Assignment[]
   candidate: T3Candidate | null
   verification: T3Verification | null
   review: (T3Review & { taskId: string }) | null
+  authorization?: T3Authorization | null
+  publication?: { planDigest: string; identityDigest: string }
   designApproved: boolean
   repairs: number
   reason: string | null
@@ -154,7 +185,7 @@ function overlap(a: string, b: string): boolean {
   return a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`)
 }
 function terminal(phase: T3Phase): boolean {
-  return ["done", "no-op", "rejected", "cancelled"].includes(phase)
+  return ["published", "done", "no-op", "rejected", "cancelled"].includes(phase)
 }
 const board: Record<T3Phase, T3Board> = {
   research: "To Research",
@@ -165,6 +196,7 @@ const board: Record<T3Phase, T3Board> = {
   review: "To Review",
   release: "PR approved",
   ready: "PR approved",
+  published: "PR approved",
   done: "Done",
   "no-op": "Planning",
   rejected: "Planning",
@@ -177,13 +209,18 @@ export class T3WorkflowEngine {
   readonly personas: Map<string, T3Persona>
   readonly policy: T3Policy
   readonly policyDigest: string
+  readonly budget: T3BudgetLedger | undefined
 
   constructor(
     readonly journal: T3Journal,
     policy: T3Policy,
     personas: T3Persona[],
-    private readonly clock = Date.now
+    private readonly clock = Date.now,
+    readonly candidatePolicy?: T3CandidatePolicy,
+    budgetPolicy?: BudgetPolicy
   ) {
+    this.candidatePolicy = candidatePolicy ? structuredClone(candidatePolicy) : undefined
+    this.budget = budgetPolicy ? new T3BudgetLedger(journal, budgetPolicy, clock) : undefined
     this.policy = structuredClone(policy)
     this.personas = new Map(structuredClone(personas).map((p) => [p.definition.id, p]))
     this.policyDigest = digest({ policy: this.policy, personas: [...this.personas.values()] })
@@ -248,6 +285,7 @@ export class T3WorkflowEngine {
       }
       const item: T3Workflow = {
         id,
+        createdAt: this.clock(),
         policyDigest: this.policyDigest,
         source: structuredClone(source),
         research: null,
@@ -272,23 +310,148 @@ export class T3WorkflowEngine {
     })
   }
 
-  /** Quota weight influences selection within explicitly authorized role personas; never changes providers. */
-  selectPersona(projectId: string, role: T3Role): T3Persona {
+  /** Host-only adapter authenticates the operator outside worker JSON. An override never bypasses scope/capacity/budgets. */
+  allowDuplicate(lease: T3Lease, id: string, expiresAt: number, authorize: T3HumanAdapter): void {
+    prepareT3Mutation(this.journal, lease, (journal) => {
+      const item = journal.read<T3Workflow>(lease.projectId, "workflow", id)!.value
+      this.assertPolicy(item)
+      if (
+        item.phase !== "planner" ||
+        !item.proposal ||
+        !Number.isFinite(expiresAt) ||
+        expiresAt <= this.clock() ||
+        expiresAt > this.clock() + 7 * 86400000
+      )
+        throw new Error("Current planner proposal and bounded override expiry required")
+      const proposalDigest = digest(item.proposal)
+      const authority = authorizeT3Decision(
+        journal,
+        lease,
+        {
+          action: "dedupe.override",
+          subject: id,
+          workflowId: id,
+          policyDigest: this.policyDigest,
+          payloadDigest: digest({ proposalDigest, expiresAt })
+        },
+        [...this.personas.keys()],
+        this.clock,
+        authorize
+      )
+      const row = journal.read(lease.projectId, "dedupe-override", id)
+      journal.write("dedupe-override", id, { proposalDigest, expiresAt, ...authority }, row?.version ?? 0)
+      journal.event("t3.workflow.operator-action", id, {
+        action: "dedupe-override",
+        proposalDigest,
+        expiresAt,
+        ...authority
+      })
+    })
+  }
+
+  /** Eligibility is filtered before scoring; evidence cannot grant a role or break independence. */
+  personaSelection(projectId: string, role: T3Role, eligible?: readonly string[], workflow?: T3Workflow) {
     const usage = this.usage(projectId)
-    const ids = this.policy.rolePersonas[role]
-    return ids
-      .map((id) => this.personas.get(id)!)
-      .sort((a, b) => {
-        const score = (p: T3Persona) => (usage.perPersona[p.definition.id] ?? 0) / (p.manager?.taskQuotaWeight ?? 1)
-        return score(a) - score(b) || a.definition.id.localeCompare(b.definition.id)
-      })[0]!
+    const independent = (id: string) => {
+      if (!workflow) return true
+      if (role === "planner" && id === workflow.researchPersonaId) return false
+      return !workflow.assignments.some(
+        (a) =>
+          a.personaId === id &&
+          ((["design", "verification", "review", "release"].includes(role) && a.role === "implementation") ||
+            (role === "implementation" &&
+              ["planner", "design", "verification", "review", "release"].includes(a.role)) ||
+            (["verification", "review", "release"].includes(role) &&
+              ["verification", "review", "release"].includes(a.role) &&
+              role !== a.role))
+      )
+    }
+    const ids = this.policy.rolePersonas[role].filter((id) => (!eligible || eligible.includes(id)) && independent(id))
+    if (!ids.length) throw new Error("No authorized independent persona in required coder tier; no downshift permitted")
+    // Immutable terminal outcomes survive repair, unlike the current candidate projection.
+    // Legacy events lacking complete bindings are unknown and excluded.
+    const outcomes = this.journal.db
+      .prepare(
+        "SELECT subject,data FROM events WHERE project=? AND kind='t3.workflow.selection-outcome' ORDER BY sequence"
+      )
+      .all(projectId)
+      .flatMap((row) => {
+        const outcome = JSON.parse(String(row.data)) as {
+          policyDigest: string
+          role: T3Role
+          personaId: string
+          accepted: boolean
+          assignmentId: string
+          evaluatorId: string
+          revision: string
+          sourceDigest: string
+        }
+        const item = this.journal.read<T3Workflow>(projectId, "workflow", String(row.subject))?.value
+        if (
+          !item ||
+          item.policyDigest !== this.policyDigest ||
+          outcome.policyDigest !== this.policyDigest ||
+          outcome.sourceDigest !== item.source.digest ||
+          typeof outcome.accepted !== "boolean"
+        )
+          return []
+        const producer = item.assignments.find((a) => a.id === outcome.assignmentId)
+        const evaluator = item.assignments.find((a) => a.id === outcome.evaluatorId)
+        if (
+          !producer ||
+          !evaluator ||
+          producer.status !== "completed" ||
+          !producer.resultApplied ||
+          evaluator.status !== "completed" ||
+          !evaluator.resultApplied ||
+          producer.role !== outcome.role ||
+          producer.personaId !== outcome.personaId ||
+          producer.personaId === evaluator.personaId ||
+          evaluator.revision !== outcome.revision ||
+          !(outcome.role === "research"
+            ? evaluator.role === "planner"
+            : outcome.role === "implementation" && ["verification", "review"].includes(evaluator.role))
+        )
+          return []
+        return [outcome]
+      })
+    const selection = evidencePersonaSelection(
+      ids.map((id) => {
+        const persona = this.personas.get(id)!
+        const observations = outcomes.filter((o) => o.role === role && o.personaId === id)
+        return {
+          id,
+          weight: persona.manager?.taskQuotaWeight ?? 1,
+          dispatches: usage.perPersona[id] ?? 0,
+          observations: observations.length,
+          accepted: observations.filter((o) => o.accepted).length
+        }
+      })
+    )
+    return {
+      ...selection,
+      observationSemantics:
+        role === "research"
+          ? "Independent planner admission decisions; not implementation success or deployment efficacy"
+          : "Independent terminal verification/review outcomes; unknown evidence excluded"
+    }
+  }
+  selectPersona(projectId: string, role: T3Role, eligible?: readonly string[], workflow?: T3Workflow): T3Persona {
+    return this.personas.get(this.personaSelection(projectId, role, eligible, workflow).personaId)!
   }
 
   prepareAssignment(
     lease: T3Lease,
     id: string,
     assignment: Omit<T3Assignment, "taskId" | "runId" | "status" | "resultApplied">,
-    estimatedTokens: number
+    estimatedTokens: number,
+    dispatch?: {
+      effectId: string
+      tool: string
+      arguments: Record<string, unknown>
+      estimate?: BudgetAmount
+      governance?: unknown
+    }
   ): T3Workflow {
     positive(estimatedTokens, "Dispatch token reservation")
     return this.change(lease, id, (item) => {
@@ -318,7 +481,7 @@ export class T3WorkflowEngine {
         throw new Error("Assignment identity already exists")
       const implementation = item.assignments.filter((a) => a.role === "implementation")
       if (
-        ["verification", "review", "release"].includes(assignment.role) &&
+        ["design", "verification", "review", "release"].includes(assignment.role) &&
         implementation.some((a) => a.personaId === assignment.personaId)
       )
         throw new Error("Implementation must have independent verification, review and release personas")
@@ -366,6 +529,25 @@ export class T3WorkflowEngine {
         },
         previous?.version ?? 0
       )
+      if (this.budget)
+        this.budget.reserveInTransaction(lease.projectId, {
+          id: assignment.id,
+          workflowId: id,
+          attempt: item.repairs + 1,
+          purpose: assignment.role,
+          amount: dispatch?.estimate ??
+            this.budget.policy.estimates?.[assignment.role] ?? { tokens: estimatedTokens, actions: 1 }
+        })
+      if (dispatch) {
+        this.journal.reserveEffectInTransaction(dispatch.effectId, dispatch.tool, dispatch.arguments)
+        if (dispatch.governance) this.journal.write("dispatch-governance", assignment.id, dispatch.governance, 0)
+      }
+      if (assignment.role === "implementation")
+        this.journal.event("t3.workflow.attempt", id, {
+          attempt: item.repairs + 1,
+          assignmentId: assignment.id,
+          personaId: assignment.personaId
+        })
       item.assignments.push({ ...assignment, taskId: null, runId: null, status: "prepared", resultApplied: false })
       if (assignment.role === "research") item.board = "Researching"
       if (assignment.role === "implementation") item.board = "Doing"
@@ -425,6 +607,9 @@ export class T3WorkflowEngine {
       )
         throw new Error("Terminal run reused for another responsibility")
       if (!["completed", "failed", "cancelled"].includes(receipt.status)) throw new Error("Invalid terminal task state")
+      // The host completion schema has no trusted billing fields; unknown remains reserved.
+      if (this.budget) this.budget.settleInTransaction(lease.projectId, assignmentId, null)
+      this.journal.event("t3.workflow.usage-unknown", id, { assignmentId })
       assignment.runId = receipt.runId
       assignment.status = receipt.status
       if (observation) {
@@ -446,7 +631,22 @@ export class T3WorkflowEngine {
     assignmentId: string,
     result: { proposal: T3Proposal } | { noOp: string; inspectedPaths: string[] }
   ): void {
+    this.journal.assertOutsideTransaction()
+    this.journal.assertOwner(lease)
+    result = structuredClone(result)
+    const before = this.get(lease.projectId, id)
+    const materialEvidence =
+      "proposal" in result
+        ? deriveT3MaterialEvidence(
+            before.value.source,
+            before.value.policyDigest,
+            result.proposal.scope,
+            result.proposal.evidenceHashes
+          )
+        : undefined
     this.change(lease, id, (item) => {
+      if (digest(this.get(lease.projectId, id)) !== digest(before))
+        throw new Error("Research changed during material evidence preflight")
       this.completed(item, assignmentId, "research")
       const paths = "proposal" in result ? result.proposal.inspectedPaths : result.inspectedPaths
       if (
@@ -481,6 +681,26 @@ export class T3WorkflowEngine {
         proposal.dependencies.some((s) => typeof s !== "string" || !s || s === id)
       )
         throw new Error("Invalid proposal risk or dependencies")
+      if (
+        proposal.complexity !== undefined &&
+        (!["simple", "routine", "very-complex"].includes(proposal.complexity.tier) ||
+          !proposal.complexity.rationale?.trim() ||
+          proposal.complexity.rationale.length > 2000)
+      )
+        throw new Error("Bounded evidence-based complexity rationale required")
+      if (proposal.userWorkflow !== undefined) nonempty(proposal.userWorkflow, "User workflow")
+      if (
+        proposal.evidenceHashes !== undefined &&
+        (!proposal.evidenceHashes ||
+          typeof proposal.evidenceHashes !== "object" ||
+          Array.isArray(proposal.evidenceHashes) ||
+          Object.keys(proposal.evidenceHashes).length > 128 ||
+          Object.entries(proposal.evidenceHashes).some(
+            ([path, hash]) => !paths.includes(path) || !/^[a-f0-9]{64}$/.test(hash)
+          ))
+      )
+        throw new Error("Bounded inspected evidence hashes required")
+      item.materialEvidence = materialEvidence!
       item.proposal = structuredClone(proposal)
       item.research = { inspectedPaths: [...paths], conclusion: "proposal", summary: proposal.problem }
       item.fingerprint = digest({
@@ -501,13 +721,63 @@ export class T3WorkflowEngine {
     reason: string,
     currentSourceDigest: string
   ): void {
+    this.journal.assertOutsideTransaction()
+    this.journal.assertOwner(lease)
+    // Git/blob authentication is outside BEGIN IMMEDIATE. The complete record set
+    // is checked under the fence, including overrides, source/policy and phantoms.
+    const snapshot = this.researchReadSet(lease.projectId)
+    const current = this.get(lease.projectId, id).value
+    const evidence = new Map<string, string>()
+    if (decision === "admit") {
+      const identity = problemIdentity(
+        current.proposal!.problem,
+        current.proposal!.userWorkflow ?? current.proposal!.goal,
+        current.proposal!.scope
+      )
+      const rows = this.journal.list<T3Workflow>(lease.projectId, "workflow")
+      const matching = rows.filter(
+        ({ value: w }) =>
+          w.proposal &&
+          problemIdentity(w.proposal.problem, w.proposal.userWorkflow ?? w.proposal.goal, w.proposal.scope) === identity
+      )
+      if (matching.length > 128) throw new Error("Material evidence history exceeds bound; operator review required")
+      for (const { value: w } of matching) {
+        const material = deriveT3MaterialEvidence(
+          w.source,
+          w.policyDigest,
+          w.proposal!.scope,
+          w.proposal!.evidenceHashes
+        )
+        // Historical records without a canonical identity are independently derived;
+        // stored canonical identities must match. Never fall back to worker maps.
+        if (w.materialEvidence && digest(w.materialEvidence) !== digest(material))
+          throw new Error("Stored material evidence mismatch")
+        evidence.set(w.id, material.digest)
+      }
+    }
     this.change(lease, id, (item) => {
+      if (this.researchReadSet(lease.projectId) !== snapshot)
+        throw new Error("Research changed during material evidence preflight")
       this.assertRunning(lease)
       this.completed(item, assignmentId, "planner")
       nonempty(reason, "Planner reason")
       if (!["admit", "defer", "reject"].includes(decision)) throw new Error("Invalid planner decision")
       item.reason = reason
       if (decision === "defer") return
+      {
+        const research = item.assignments.find((a) => a.role === "research" && a.resultApplied)
+        if (research)
+          this.journal.event("t3.workflow.selection-outcome", id, {
+            policyDigest: item.policyDigest,
+            sourceDigest: item.source.digest,
+            role: "research",
+            personaId: research.personaId,
+            accepted: decision === "admit",
+            assignmentId: research.id,
+            evaluatorId: assignmentId,
+            revision: item.source.revision
+          })
+      }
       if (decision === "reject") {
         this.move(item, "rejected")
         return
@@ -519,12 +789,42 @@ export class T3WorkflowEngine {
         .list<T3Workflow>(lease.projectId, "workflow")
         .filter((row) => row.id !== id)
         .map((row) => row.value)
-      if (
-        others.some(
-          (other) => other.fingerprint === item.fingerprint && !["rejected", "cancelled"].includes(other.phase)
-        )
+      const identity = (p: T3Proposal) => problemIdentity(p.problem, p.userWorkflow ?? p.goal, p.scope)
+      const updates = new Map(
+        this.journal.db
+          .prepare(
+            "SELECT subject,MAX(sequence) AS sequence FROM events WHERE project=? AND kind='workflow' GROUP BY subject"
+          )
+          .all(lease.projectId)
+          .map((row) => [String(row.subject), Number(row.sequence)])
       )
-        throw new Error("Duplicate proposal")
+      const history = others
+        .filter((w) => w.proposal && (w.admitted || ["done", "no-op", "rejected", "cancelled"].includes(w.phase)))
+        .sort((a, b) => (updates.get(b.id) ?? 0) - (updates.get(a.id) ?? 0) || a.id.localeCompare(b.id))
+      const duplicate = decideResolutionDuplicate(
+        identity(proposal),
+        evidence.get(item.id)!,
+        history.map((w) => ({
+          id: w.id,
+          identity: identity(w.proposal!),
+          evidenceDigest: evidence.get(w.id) ?? "uncompared-different-problem",
+          resolved: w.admitted || ["done", "no-op"].includes(w.phase),
+          reversed: ["rejected", "cancelled"].includes(w.phase)
+        }))
+      )
+      const override = this.journal.read<{ proposalDigest: string; expiresAt: number }>(
+        lease.projectId,
+        "dedupe-override",
+        id
+      )?.value
+      const overridden = !!override && override.proposalDigest === digest(proposal) && override.expiresAt > this.clock()
+      this.journal.write(
+        "dedupe-decision",
+        id,
+        { ...duplicate, overridden },
+        this.journal.read(lease.projectId, "dedupe-decision", id)?.version ?? 0
+      )
+      if (duplicate.suppress && !overridden) throw new Error("Duplicate proposal")
       for (const dependency of proposal.dependencies)
         if (!others.some((other) => other.id === dependency && other.phase === "done"))
           throw new Error("Unclosed dependency")
@@ -541,6 +841,12 @@ export class T3WorkflowEngine {
         this.policy.estimatedTokenBudget
       )
         throw new Error("Insufficient estimated token budget for proposal")
+      this.journal.event("t3.workflow.admitted", id, {
+        sourceRevision: item.source.revision,
+        proposalDigest: digest(item.proposal),
+        policyDigest: item.policyDigest,
+        personaId: item.researchPersonaId
+      })
       item.admitted = true
       this.move(item, proposal.risk === "high" ? "design" : "implementation")
     })
@@ -552,15 +858,28 @@ export class T3WorkflowEngine {
       nonempty(reason, "Design decision")
       if (typeof approved !== "boolean") throw new Error("Design verdict must be boolean")
       item.reason = reason
-      item.designApproved = approved
-      this.move(item, approved ? "implementation" : "rejected")
+      if (item.candidate) {
+        if (
+          !item.authorization ||
+          candidateAuthorization(item, item.candidate, this.candidatePolicy).envelopeDigest !==
+            item.authorization.envelopeDigest
+        )
+          throw new Error("Candidate design envelope changed")
+        item.authorization.design = approved
+          ? { assignmentId, envelopeDigest: item.authorization.envelopeDigest }
+          : null
+        if (approved) this.move(item, "verification")
+        else this.repair(item, reason)
+      } else {
+        item.designApproved = approved
+        this.move(item, approved ? "implementation" : "rejected")
+      }
     })
   }
 
   recordCandidate(lease: T3Lease, id: string, assignmentId: string, candidate: T3Candidate): void {
     this.change(lease, id, (item) => {
       const assignment = this.completed(item, assignmentId, "implementation")
-      if (item.proposal!.risk === "high" && !item.designApproved) throw new Error("High-risk design approval required")
       hex(candidate.revision, "candidate revision", "40,64")
       hex(candidate.treeDigest, "candidate tree digest", "64")
       if (candidate.implementationTaskId !== assignment.taskId || candidate.revision === item.source.revision)
@@ -573,16 +892,46 @@ export class T3WorkflowEngine {
         )
       )
         throw new Error("Candidate changed paths outside admitted scope")
+      const authorization = candidateAuthorization(item, candidate, this.candidatePolicy)
       item.candidate = structuredClone(candidate)
+      item.authorization = authorization
+      if (this.candidatePolicy)
+        authorization.coverage = protectedCoverage(authorization, candidate, this.candidatePolicy)
       item.verification = null
       item.review = null
-      this.move(item, "verification")
+      this.move(item, authorization.envelope.risk === "high" ? "design" : "verification")
+    })
+  }
+
+  private selectionOutcome(item: T3Workflow, evaluatorId: string, accepted: boolean): void {
+    const producer = item.assignments.find(
+      (a) => a.role === "implementation" && a.taskId === item.candidate?.implementationTaskId
+    )
+    if (!producer || !item.candidate) throw new Error("Exact implementation assignment required")
+    this.journal.event("t3.workflow.selection-outcome", item.id, {
+      policyDigest: item.policyDigest,
+      sourceDigest: item.source.digest,
+      role: "implementation",
+      personaId: producer.personaId,
+      accepted,
+      assignmentId: producer.id,
+      evaluatorId,
+      revision: item.candidate.revision,
+      attempt: item.repairs + 1,
+      treeDigest: item.candidate.treeDigest,
+      authorizationDigest: item.authorization!.envelopeDigest
     })
   }
 
   recordVerification(lease: T3Lease, id: string, assignmentId: string, evidence: T3Verification): void {
     this.change(lease, id, (item) => {
       this.completed(item, assignmentId, "verification")
+      assertVerificationCoverage(item, this.candidatePolicy, evidence.policyDigest)
+      if (
+        evidence.authorizationDigest !== item.authorization!.envelopeDigest ||
+        evidence.coverageDigest !== item.authorization!.coverage!.digest
+      )
+        throw new Error("Verification authorization binding mismatch")
       if (
         typeof evidence.passed !== "boolean" ||
         evidence.isolation !== "protected" ||
@@ -592,6 +941,13 @@ export class T3WorkflowEngine {
         throw new Error("Verification does not bind the protected exact candidate")
       hex(evidence.policyDigest, "verification policy", "64")
       hex(evidence.receiptDigest, "verification receipt", "64")
+      this.journal.event("t3.workflow.verified", id, {
+        attempt: item.repairs + 1,
+        revision: evidence.revision,
+        passed: evidence.passed,
+        authorizationDigest: evidence.authorizationDigest
+      })
+      if (!evidence.passed) this.selectionOutcome(item, assignmentId, false)
       item.verification = structuredClone(evidence)
       if (evidence.passed) this.move(item, "review")
       else this.repair(item, "Protected verification failed")
@@ -601,6 +957,7 @@ export class T3WorkflowEngine {
   recordReview(lease: T3Lease, id: string, assignmentId: string, result: T3Review): void {
     this.change(lease, id, (item) => {
       const assignment = this.completed(item, assignmentId, "review")
+      assertCandidateAuthorization(item, this.candidatePolicy)
       if (
         result.revision !== item.candidate?.revision ||
         !item.verification?.passed ||
@@ -628,6 +985,13 @@ export class T3WorkflowEngine {
         (result.accepted && result.criteria.some((c) => !c.passed))
       )
         throw new Error("Independent evidence for every acceptance criterion required")
+      this.journal.event("t3.workflow.reviewed", id, {
+        attempt: item.repairs + 1,
+        revision: result.revision,
+        accepted: result.accepted,
+        assignmentId
+      })
+      this.selectionOutcome(item, assignmentId, result.accepted)
       item.review = { ...structuredClone(result), taskId: assignment.taskId! }
       if (result.accepted) this.move(item, "release")
       else
@@ -667,6 +1031,24 @@ export class T3WorkflowEngine {
     })
   }
 
+  /** Trusted local observation only; no remote operation or completion is synthesized. */
+  recordPublished(lease: T3Lease, id: string, planDigest: string): void {
+    this.change(lease, id, (item) => {
+      if (!["ready", "published"].includes(item.phase))
+        throw new Error("Release-ready candidate required for publication disposition")
+      this.assertAccepted(item, item.candidate!.revision)
+      const reservation = assertT3Published(this.journal, lease.projectId, planDigest, item)
+      const record = { planDigest, identityDigest: digest(reservation.identity) }
+      if (item.phase === "published") {
+        if (digest(item.publication) !== digest(record)) throw new Error("Published replay payload changed")
+        return
+      }
+      item.publication = record
+      this.journal.event("t3.workflow.published", id, { ...record, revision: item.candidate!.revision })
+      this.move(item, "published")
+    })
+  }
+
   /** This does NOT merge. A trusted release adapter must first observe actual merge AND closure. */
   recordClosure(
     lease: T3Lease,
@@ -675,12 +1057,13 @@ export class T3WorkflowEngine {
   ): void {
     this.change(lease, id, (item) => {
       this.assertRunning(lease)
-      if (item.phase !== "ready" || !receipt.closed) throw new Error("Actual merge and closure are required for Done")
+      if (!["ready", "published"].includes(item.phase) || !receipt.closed)
+        throw new Error("Actual merge and closure are required for Done")
       this.assertAccepted(item, receipt.candidateRevision)
       hex(receipt.mergedRevision, "merged revision", "40,64")
       nonempty(receipt.evidence, "Merge/closure observation")
       item.mergedRevision = receipt.mergedRevision
-      this.journal.event("release.observed", id, receipt)
+      this.journal.event("t3.workflow.closed", id, receipt)
       this.move(item, "done")
     })
   }
@@ -738,7 +1121,10 @@ export class T3WorkflowEngine {
     return assignment
   }
 
-  private assertAccepted(item: T3Workflow, head: string): void {
+  assertAccepted(item: T3Workflow, head: string): void {
+    this.assertPolicy(item)
+    assertCandidateAuthorization(item, this.candidatePolicy)
+    if (item.verification) assertVerificationCoverage(item, this.candidatePolicy, item.verification.policyDigest)
     if (
       !item.candidate ||
       item.candidate.revision !== head ||
@@ -758,6 +1144,8 @@ export class T3WorkflowEngine {
   private repair(item: T3Workflow, reason: string): void {
     item.reason = reason
     item.repairFrom = { candidate: item.candidate, verification: item.verification, review: item.review }
+    item.authorization = null
+    item.designApproved = false
     item.candidate = null
     item.verification = null
     item.review = null
@@ -765,10 +1153,21 @@ export class T3WorkflowEngine {
     this.move(item, item.repairs > this.policy.maxRepairs ? "rejected" : "implementation")
   }
 
+  private researchReadSet(projectId: string): string {
+    return digest(
+      this.journal.db
+        .prepare("SELECT kind,id,version,data FROM records WHERE project=? ORDER BY kind,id")
+        .all(projectId)
+        .map((row) => ({ ...row }))
+    )
+  }
+
   private change(lease: T3Lease, id: string, action: (item: T3Workflow) => void): T3Workflow {
     return this.journal.transaction(lease, () => {
       const row = this.get(lease.projectId, id)
       this.assertPolicy(row.value)
+      const previousPhase = row.value.phase
+      const previousRepairs = row.value.repairs
       const reserved = publicationReservations(this.journal, lease.projectId).some((r) => r.identity.workflowId === id)
       const before = digest({ phase: row.value.phase, candidate: row.value.candidate, admitted: row.value.admitted })
       action(row.value)
@@ -777,7 +1176,15 @@ export class T3WorkflowEngine {
         before !== digest({ phase: row.value.phase, candidate: row.value.candidate, admitted: row.value.admitted })
       )
         throw new Error("Unsettled publication retains workflow reservation; reconcile and disable sends first")
+      if (row.value.repairs > previousRepairs)
+        this.journal.event("t3.workflow.repair", id, { attempt: row.value.repairs, reason: row.value.reason })
       this.journal.write("workflow", id, row.value, row.version)
+      this.journal.event("workflow.transition", id, {
+        previousPhase,
+        phase: row.value.phase,
+        attempt: row.value.repairs + 1,
+        candidate: row.value.candidate?.revision ?? null
+      })
       return row.value
     })
   }

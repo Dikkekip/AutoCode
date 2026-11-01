@@ -33,6 +33,9 @@
     },
     {
       "path": "../memory-runtime"
+    },
+    {
+      "path": "../governance-runtime"
     }
   ]
 }
