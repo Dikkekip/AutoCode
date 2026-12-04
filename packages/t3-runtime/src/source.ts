@@ -22,14 +22,18 @@ export function sourcePath(path: string): string {
   return path
 }
 
-function git(repository: string, args: string[]): string {
+function gitBytes(repository: string, args: string[]): Buffer {
   if (!isAbsolute(repository)) throw new Error("Absolute repository required")
   const bytes = execFileSync("git", ["--no-optional-locks", "-C", repository, ...args], {
     maxBuffer: 16 * 1024 * 1024,
     timeout: 10_000,
     env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_NO_REPLACE_OBJECTS: "1" }
   })
-  return new TextDecoder("utf-8", { fatal: true }).decode(bytes)
+  return bytes
+}
+
+function git(repository: string, args: string[]): string {
+  return new TextDecoder("utf-8", { fatal: true }).decode(gitBytes(repository, args))
 }
 
 /** A committed tree inventory, including file modes and blob identities; no working-tree data. */
@@ -98,4 +102,18 @@ export function readT3SourceFile(
   if (!Number.isSafeInteger(size) || size > maxBytes) throw new Error("Source blob exceeds read budget")
   const content = git(source.repository, ["cat-file", "blob", entry.objectId])
   return { content, digest: createHash("sha256").update(content).digest("hex") }
+}
+
+/** Hash captured regular bytes, including binary files, without working-tree substitution. */
+export function hashT3SourceFile(source: T3Source, path: string): { sha256: string; size: number } {
+  assertT3Source(source)
+  const entry = source.files.find((file) => file.path === sourcePath(path))
+  if (!entry || !["100644", "100755"].includes(entry.mode))
+    throw new Error("Material evidence requires captured regular files")
+  const size = Number(git(source.repository, ["cat-file", "-s", entry.objectId]).trim())
+  if (!Number.isSafeInteger(size) || size < 0 || size > 1024 * 1024)
+    throw new Error("Material evidence blob exceeds read budget")
+  const bytes = gitBytes(source.repository, ["cat-file", "blob", entry.objectId])
+  if (bytes.length !== size) throw new Error("Material evidence size mismatch")
+  return { sha256: createHash("sha256").update(bytes).digest("hex"), size }
 }

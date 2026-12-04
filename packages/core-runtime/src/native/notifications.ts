@@ -1,40 +1,22 @@
 // New: channel-neutral incident/outbox policy. Produces local delivery intents only; never sends messages.
 import { createHash } from "node:crypto"
+import {
+  incidentDescriptions as descriptions,
+  type IncidentCause as NativeIncidentCause,
+  type IncidentSignal as NativeIncidentSignal,
+  type Notification as NativeNotification,
+  type NotificationPolicy as NativeNotificationPolicy,
+  notificationQuiet as quiet
+} from "@autocode/governance-runtime"
 import type { NativeEvidenceStore } from "./store.js"
-export type NativeIncidentCause =
-  | "approval_required"
-  | "uncertain_effect"
-  | "repair_repeated"
-  | "budget_exhausted"
-  | "rollback"
-  | "verified_completion"
-export interface NativeIncidentSignal {
-  workflowId: string
-  attemptId: string
-  cause: NativeIncidentCause
-}
-export interface NativeNotificationPolicy {
-  enabled: boolean
-  quietHours: { timeZone: string; startHour: number; endHour: number }
-  urgentBypassQuietHours: boolean
-  reminderMs?: number
-  digestMs?: number
-}
-export interface NativeNotification {
-  id: string
-  incidentId: string
-  boardId: string
-  workflowId: string
-  attemptId: string
-  cause: NativeIncidentCause
-  urgency: "normal" | "urgent"
-  summary: string
-  nextAction: string
-  evidencePointer: string
-  state: "pending" | "delivered" | "cancelled"
-  createdAt: number
-  deliveredAt?: number
-}
+
+export type {
+  IncidentCause as NativeIncidentCause,
+  IncidentSignal as NativeIncidentSignal,
+  Notification as NativeNotification,
+  NotificationPolicy as NativeNotificationPolicy
+} from "@autocode/governance-runtime"
+
 interface Incident extends NativeIncidentSignal {
   boardId: string
   active: boolean
@@ -44,52 +26,7 @@ interface Incident extends NativeIncidentSignal {
   lastPlannedAt?: number
   resolvedAt?: number
 }
-const descriptions: Record<NativeIncidentCause, { summary: string; nextAction: string; urgent: boolean }> = {
-  approval_required: {
-    summary: "Independent operator decision required",
-    nextAction: "Inspect workflow evidence and its permitted recovery plan",
-    urgent: false
-  },
-  uncertain_effect: {
-    summary: "An external effect has an unresolved outcome",
-    nextAction: "Inspect the external operation before any retry",
-    urgent: true
-  },
-  repair_repeated: {
-    summary: "The workflow has required repeated repair",
-    nextAction: "Inspect prior attempt evidence and decide whether to continue",
-    urgent: false
-  },
-  budget_exhausted: {
-    summary: "The workflow budget is exhausted",
-    nextAction: "Inspect usage and the reviewed budget before admitting more work",
-    urgent: false
-  },
-  rollback: {
-    summary: "Deployment rollback was observed",
-    nextAction: "Inspect restored revision and health evidence",
-    urgent: true
-  },
-  verified_completion: {
-    summary: "Exact-revision deployment was verified",
-    nextAction: "Inspect deployment and retention observation evidence",
-    urgent: false
-  }
-}
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex")
-function quiet(policy: NativeNotificationPolicy, now: number) {
-  const { startHour, endHour, timeZone } = policy.quietHours
-  if (![startHour, endHour].every((hour) => Number.isInteger(hour) && hour >= 0 && hour < 24))
-    throw new Error("Invalid notification quiet hours")
-  const hour = Number(
-    new Intl.DateTimeFormat("en-GB", { timeZone, hour: "numeric", hourCycle: "h23" }).format(new Date(now))
-  )
-  return startHour === endHour
-    ? false
-    : startHour < endHour
-      ? hour >= startHour && hour < endHour
-      : hour >= startHour || hour < endHour
-}
 /** Signals describe the complete currently actionable set for this board. Resolution never grants workflow authority. */
 export async function planNativeNotifications(
   store: NativeEvidenceStore,

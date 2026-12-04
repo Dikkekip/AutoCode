@@ -1,17 +1,23 @@
 import { execFileSync } from "node:child_process"
 import { createHash } from "node:crypto"
-import { chmodSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import {
+  approveT3DispatchPolicy,
   captureT3Source,
+  digest,
   resolveT3Personas,
   retainT3DispatchBrief,
   T3CallbackTransport,
   T3Coordinator,
   T3Host,
   T3Journal,
-  T3WorkflowEngine
+  type T3Proposal,
+  type T3Role,
+  T3UsageImporter,
+  T3WorkflowEngine,
+  t3OutcomeReport
 } from "@autocode/t3-runtime"
 import { loadProjectProfile } from "@openclaw/project-profiles"
 import { afterEach, describe, expect, it } from "vitest"
@@ -21,7 +27,7 @@ afterEach(() => {
   for (const cleanup of cleanups.splice(0).reverse()) cleanup()
 })
 
-function fixture() {
+function fixture(clock = Date.now) {
   const dir = mkdtempSync(join(tmpdir(), "autocode-t3-coordinator-"))
   cleanups.push(() => rmSync(dir, { recursive: true, force: true }))
   const repository = join(dir, "repo")
@@ -41,7 +47,7 @@ function fixture() {
     "fixture"
   ])
   const source = captureT3Source(repository)
-  const journal = new T3Journal(join(dir, "journal.sqlite"))
+  const journal = new T3Journal(join(dir, "journal.sqlite"), clock)
   cleanups.push(() => journal.close())
   const lease = journal.acquire("autocode-project")!
   const personas = resolveT3Personas(loadProjectProfile("minimal-repo"))
@@ -65,7 +71,8 @@ function fixture() {
         release: ["release-manager"]
       }
     },
-    personas
+    personas,
+    clock
   )
   engine.startResearch(lease, "research-one", "backend-engineer", source)
   const capabilities = {
@@ -117,6 +124,18 @@ function fixture() {
       codex_local: { providerInstanceId: "codex-instance", model: "fixture-model", options: { effort: "medium" } }
     }
   }
+  approveT3DispatchPolicy(
+    journal,
+    lease,
+    {
+      version: 1,
+      policyDigest: engine.policyDigest,
+      mode: "compatibility",
+      rationale: "Explicit legacy fixture compatibility"
+    },
+    [...engine.personas.keys()],
+    (binding) => ({ binding, operatorId: "fixture-operator", rationale: "Controlled fixture" })
+  )
   const coordinator = new T3Coordinator(engine, host, config)
   const content = "Inspect source without implementing."
   const skill = { content, digest: createHash("sha256").update(content).digest("hex") }
@@ -164,6 +183,24 @@ function fixture() {
 }
 
 describe("event-driven T3 coordinator", () => {
+  it("rejects missing reviewed dispatch policy and governed configuration before any host action", async () => {
+    const f = fixture()
+    f.journal.db.prepare("DELETE FROM records WHERE project=? AND kind='dispatch-policy'").run(f.lease.projectId)
+    await expect(f.coordinator.dispatch(f.lease, "research-one", f.skill, 100)).rejects.toThrow(
+      "reviewed dispatch policy"
+    )
+    expect(f.calls).toEqual([])
+    approveT3DispatchPolicy(
+      f.journal,
+      f.lease,
+      { version: 1, policyDigest: f.engine.policyDigest, mode: "governed", rationale: "Require all service gates" },
+      [],
+      (binding) => ({ binding, operatorId: "operator", rationale: "Fixture" })
+    )
+    await expect(f.coordinator.dispatch(f.lease, "research-one", f.skill, 100)).rejects.toThrow("Required governed")
+    expect(f.calls).toEqual([])
+    expect(f.journal.effects(f.lease.projectId)).toEqual([])
+  })
   it("dispatches the actual persona prompt once and reattaches a durable receipt after restart", async () => {
     const f = fixture()
     const result = await f.coordinator.dispatch(f.lease, "research-one", f.skill, 100)
@@ -381,4 +418,337 @@ it("retains long briefs intact across retries and rejects substituted files or u
   expect(() => retainT3DispatchBrief(path, id, content, {})).toThrow()
   chmodSync(dir, 0o755)
   expect(() => retainT3DispatchBrief(path, "b".repeat(64), content, {})).toThrow("private")
+})
+
+it("commits the dispatch snapshot, budget, assignment and effect atomically and retains unknown usage", async () => {
+  const f = fixture()
+  const budget = {
+    version: 1 as const,
+    limits: {
+      project: { tokens: 1000, actions: 10 },
+      day: { tokens: 1000, actions: 10 },
+      workflow: { tokens: 1000, actions: 10 },
+      attempt: { tokens: 1000, actions: 10 }
+    },
+    safetyReserve: {},
+    unknownUsage: "hold" as const
+  }
+  const engine = new T3WorkflowEngine(
+    f.journal,
+    f.engine.policy,
+    [...f.engine.personas.values()],
+    Date.now,
+    undefined,
+    budget
+  )
+  const coordinator = new T3Coordinator(engine, f.host, f.config)
+  await expect(coordinator.dispatch(f.lease, "research-one", f.skill, 1001)).rejects.toThrow("budget exhausted")
+  expect(engine.get(f.lease.projectId, "research-one").value.assignments).toEqual([])
+  expect(f.journal.effects(f.lease.projectId)).toEqual([])
+  expect(f.journal.list(f.lease.projectId, "dispatch-governance")).toEqual([])
+  expect(f.journal.list(f.lease.projectId, "budget-window")).toEqual([])
+  expect(f.calls.filter((c) => c.name === "delegate_task")).toEqual([])
+  const dispatched = await coordinator.dispatch(f.lease, "research-one", f.skill, 100)
+  expect(f.journal.read(f.lease.projectId, "dispatch-governance", dispatched.assignmentId)?.value).toMatchObject({
+    control: { mode: "running" },
+    budgets: {}
+  })
+  expect(engine.get(f.lease.projectId, "research-one").value.assignments).toHaveLength(1)
+  expect(f.journal.effect(`delegate:${dispatched.assignmentId}`)?.status).toBe("confirmed")
+  expect(f.journal.list(f.lease.projectId, "budget-window")).toHaveLength(4)
+  f.setBehavior((name) => (name === "task_status" ? f.completedResult() : undefined))
+  await coordinator.onCompletionWake(f.lease, "research-one", dispatched.assignmentId, "budget-completed")
+  expect(f.journal.read(f.lease.projectId, "budget-reservation", dispatched.assignmentId)?.value).toMatchObject({
+    state: "unknown",
+    actual: {}
+  })
+  expect(f.journal.list(f.lease.projectId, "budget-window").map((r) => r.value)).toEqual(
+    Array.from({ length: 4 }, () => ({ reserved: { tokens: 100, actions: 1 }, consumed: {} }))
+  )
+})
+
+it("imports bound research/planner results and reports complete pre-admission usage through each cutoff", async () => {
+  let now = Date.now()
+  const clock = () => now
+  const f = fixture(clock)
+  const limits = { tokens: 10000, actions: 100 }
+  const budgetPolicy = {
+    version: 1 as const,
+    limits: { project: limits, day: limits, workflow: limits, attempt: limits },
+    safetyReserve: {},
+    unknownUsage: "hold" as const
+  }
+  const engine = new T3WorkflowEngine(
+    f.journal,
+    f.engine.policy,
+    [...f.engine.personas.values()],
+    clock,
+    undefined,
+    budgetPolicy
+  )
+  const coordinator = new T3Coordinator(engine, f.host, f.config)
+  const artifacts = join(f.repository, "..", "usage")
+  mkdirSync(artifacts, { mode: 0o700 })
+  const importer = new T3UsageImporter(engine.budget!, artifacts, f.repository, [...engine.personas.keys()], clock)
+  let seq = 0
+  async function complete(result: Record<string, unknown>) {
+    const taskId = `actual-task-${++seq}`,
+      runId = `actual-run-${seq}`
+    f.setBehavior((name) =>
+      name === "delegate_task"
+        ? {
+            taskId,
+            model: "fixture-model",
+            providerInstanceId: "codex-instance",
+            status: "running",
+            options: [{ id: "effort", value: "medium" }]
+          }
+        : undefined
+    )
+    const dispatched = await coordinator.dispatch(f.lease, "research-one", f.skill, 100)
+    const assignment = engine.get(f.lease.projectId, "research-one").value.assignments.at(-1)!
+    f.setBehavior((name) =>
+      name === "task_status"
+        ? {
+            taskId,
+            model: "fixture-model",
+            providerInstanceId: "codex-instance",
+            status: "completed",
+            hasPendingChildRuns: false,
+            hasPendingQuestion: false,
+            workState: "result_available",
+            latestTerminalStatus: "completed",
+            latestTerminalRunId: runId,
+            summary: JSON.stringify({
+              assignmentId: assignment.id,
+              role: assignment.role,
+              revision: assignment.revision,
+              personaDigest: assignment.personaDigest,
+              promptDigest: assignment.promptDigest,
+              sourceManifestDigest: f.source.digest,
+              result
+            })
+          }
+        : undefined
+    )
+    now += 10
+    await coordinator.onCompletionWake(f.lease, "research-one", dispatched.assignmentId, `wake-${seq}`)
+    await coordinator.applyCompletedResult(f.lease, "research-one", dispatched.assignmentId)
+    return assignment
+  }
+  function measure(assignment: { id: string; role: T3Role; revision: string }, actual: Record<string, number>) {
+    const value = {
+      version: 1,
+      projectId: f.lease.projectId,
+      reservationId: assignment.id,
+      assignmentId: assignment.id,
+      workflowId: "research-one",
+      attempt: 1,
+      providerInstanceId: "codex-instance",
+      model: "fixture-model",
+      revision: assignment.revision,
+      policyDigest: engine.policyDigest,
+      measuredAt: now,
+      actual
+    }
+    const path = join(artifacts, `usage-${assignment.id}-${digest(actual)}.json`)
+    const bytes = JSON.stringify(value)
+    writeFileSync(path, bytes, { mode: 0o600 })
+    return importer.import(f.lease, { path, sha256: createHash("sha256").update(bytes).digest("hex") }, (binding) => ({
+      binding,
+      operatorId: "independent-operator",
+      rationale: "Controlled measured usage"
+    }))
+  }
+  const proposal: T3Proposal = {
+    title: "bounded",
+    problem: "source behavior",
+    goal: engine.policy.goal,
+    lane: "backend",
+    scope: ["source.ts"],
+    inspectedPaths: ["source.ts"],
+    acceptance: ["verified"],
+    dependencies: [],
+    risk: "low",
+    estimatedTokens: 1000
+  }
+  const research = await complete({ proposal })
+  measure(research, { tokens: 80 }) // partial measurement before first admission
+  const beforeAdmission = now
+  now += 10
+  const planner = await complete({ decision: "admit", reason: "Within reviewed bounds" })
+  const admittedAt = now
+  const report = (asOf = now) =>
+    t3OutcomeReport(f.journal, f.lease.projectId, { from: admittedAt, to: admittedAt + 1, asOf })
+  now += 10
+  expect(report().workflows[0]).toMatchObject({
+    usageReservations: 2,
+    usage: "unknown",
+    actual: { tokens: null },
+    missingReservationHistory: 0
+  })
+  expect(report().denominators).toMatchObject({ admitted: 1, usageKnown: 0, costKnown: 0 })
+  const implementation = await complete({ revision: "b".repeat(40) }).catch(() => null)
+  // Completion import above cannot invent a managed candidate; its terminal budget
+  // reservation is still genuine and unknown even though source collection rejects it.
+  expect(implementation).toBeNull()
+  const implementer = engine.get(f.lease.projectId, "research-one").value.assignments.at(-1)!
+  measure(implementer, { tokens: 90, timeMs: 30, currency: 3, actions: 1 })
+  expect(report().workflows[0]).toMatchObject({ usageReservations: 3, usage: "unknown", cost: null })
+  now += 10
+  measure(planner, { tokens: 70, timeMs: 20, currency: 2, actions: 1 })
+  measure(research, { tokens: 80, timeMs: 10, currency: 1, actions: 1 })
+  measure(research, { tokens: 80, timeMs: 10, currency: 1, actions: 1 }) // replay never adds cost
+  expect(report().workflows[0]).toMatchObject({
+    usageReservations: 3,
+    usage: "actual",
+    actual: { tokens: 240, timeMs: 60, currency: 6, actions: 3 },
+    missingReservationHistory: 0
+  })
+  expect(report().denominators).toMatchObject({ usageKnown: 1, costKnown: 1 })
+  expect(report(admittedAt + 1).workflows[0]).toMatchObject({ usageReservations: 2, usage: "unknown" })
+  expect(
+    t3OutcomeReport(f.journal, f.lease.projectId, { from: beforeAdmission, to: admittedAt, asOf: now }).denominators
+      .admitted
+  ).toBe(0)
+})
+
+it("rejects forged committed hashes through retained bound completion import without applying research", async () => {
+  const f = fixture()
+  const dispatched = await f.coordinator.dispatch(f.lease, "research-one", f.skill, 100)
+  const receipt = f.completedResult()
+  const envelope = JSON.parse(receipt.summary)
+  envelope.result = {
+    proposal: {
+      title: "bounded",
+      problem: "source behavior",
+      goal: f.engine.policy.goal,
+      lane: "backend",
+      scope: ["source.ts"],
+      inspectedPaths: ["source.ts"],
+      evidenceHashes: { "source.ts": "a".repeat(64) },
+      acceptance: ["verified"],
+      dependencies: [],
+      risk: "low",
+      estimatedTokens: 1000
+    }
+  }
+  receipt.summary = JSON.stringify(envelope)
+  f.setBehavior((name) => (name === "task_status" ? receipt : undefined))
+  await f.coordinator.onCompletionWake(f.lease, "research-one", dispatched.assignmentId, "forged-material")
+  const before = f.engine.get(f.lease.projectId, "research-one")
+  const restarted = new T3Coordinator(f.engine, f.host, f.config)
+  await expect(restarted.applyCompletedResult(f.lease, "research-one", dispatched.assignmentId)).rejects.toThrow(
+    "committed bytes"
+  )
+  expect(f.engine.get(f.lease.projectId, "research-one")).toEqual(before)
+  expect(f.journal.read(f.lease.projectId, "completion", dispatched.assignmentId)?.value).toEqual(envelope)
+})
+
+it.each([
+  "omitted",
+  "empty",
+  "correct",
+  "reordered",
+  "subset"
+])("suppresses resolved duplicates through bound research import and planner admission: %s", async (representation) => {
+  const f = fixture()
+  // A second inspected file is outside the literal material scope. Its assertion
+  // cannot select a different inventory, even when omitted from inspectedPaths.
+  writeFileSync(join(f.repository, "notes.txt"), "context\n")
+  execFileSync("git", ["-C", f.repository, "add", "."])
+  execFileSync("git", [
+    "-C",
+    f.repository,
+    "-c",
+    "user.name=Fixture",
+    "-c",
+    "user.email=fixture@example.invalid",
+    "commit",
+    "--quiet",
+    "-m",
+    "context"
+  ])
+  const source = captureT3Source(f.repository)
+  f.engine.startResearch(f.lease, "resolved", "backend-engineer", source)
+  let seq = 0
+  async function bound(id: string, result: Record<string, unknown>, reject = false) {
+    const taskId = `bound-task-${++seq}`,
+      runId = `bound-run-${seq}`
+    f.setBehavior((name) =>
+      name === "delegate_task"
+        ? {
+            taskId,
+            model: "fixture-model",
+            providerInstanceId: "codex-instance",
+            status: "running",
+            options: [{ id: "effort", value: "medium" }]
+          }
+        : undefined
+    )
+    const dispatched = await f.coordinator.dispatch(f.lease, id, f.skill, 100)
+    const assignment = f.engine.get(f.lease.projectId, id).value.assignments.at(-1)!
+    const receipt = {
+      taskId,
+      model: "fixture-model",
+      providerInstanceId: "codex-instance",
+      status: "completed",
+      hasPendingChildRuns: false,
+      hasPendingQuestion: false,
+      workState: "result_available",
+      latestTerminalStatus: "completed",
+      latestTerminalRunId: runId,
+      summary: JSON.stringify({
+        assignmentId: assignment.id,
+        role: assignment.role,
+        revision: assignment.revision,
+        personaDigest: assignment.personaDigest,
+        promptDigest: assignment.promptDigest,
+        sourceManifestDigest: source.digest,
+        result
+      })
+    }
+    f.setBehavior((name) => (name === "task_status" ? receipt : undefined))
+    await f.coordinator.onCompletionWake(f.lease, id, dispatched.assignmentId, `bound-wake-${seq}`)
+    const before = f.engine.get(f.lease.projectId, id)
+    const restarted = new T3Coordinator(f.engine, f.host, f.config)
+    if (reject) {
+      await expect(restarted.applyCompletedResult(f.lease, id, assignment.id)).rejects.toThrow("Duplicate")
+      expect(f.engine.get(f.lease.projectId, id)).toEqual(before)
+    } else await restarted.applyCompletedResult(f.lease, id, assignment.id)
+  }
+  const proposal: T3Proposal = {
+    title: "bounded",
+    problem: "same committed material",
+    goal: f.engine.policy.goal,
+    lane: "backend",
+    scope: ["source.ts"],
+    inspectedPaths: ["source.ts", "notes.txt"],
+    acceptance: ["verified"],
+    dependencies: [],
+    risk: "low",
+    estimatedTokens: 1000
+  }
+  await bound("resolved", { proposal })
+  await bound("resolved", { decision: "admit", reason: "source-backed resolution" })
+  const sourceHash = createHash("sha256").update("export const ready = true\n").digest("hex")
+  const notesHash = createHash("sha256").update("context\n").digest("hex")
+  const assertions =
+    representation === "omitted"
+      ? {}
+      : {
+          evidenceHashes:
+            representation === "empty"
+              ? {}
+              : representation === "subset"
+                ? { "source.ts": sourceHash }
+                : representation === "reordered"
+                  ? { "notes.txt": notesHash, "source.ts": sourceHash }
+                  : { "source.ts": sourceHash, "notes.txt": notesHash }
+        }
+  f.engine.startResearch(f.lease, "duplicate", "backend-engineer", source)
+  await bound("duplicate", {
+    proposal: { ...proposal, ...assertions, ...(representation === "subset" ? { inspectedPaths: ["source.ts"] } : {}) }
+  })
+  await bound("duplicate", { decision: "admit", reason: "must retain same resolution" }, true)
 })

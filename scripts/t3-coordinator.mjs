@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto"
 import { closeSync, constants, fstatSync, mkdirSync, openSync, readFileSync, realpathSync, statSync } from "node:fs"
 import { dirname, isAbsolute, relative } from "node:path"
+import { loadSkillText } from "../packages/governance-runtime/dist/index.js"
 import { loadProjectProfile, validateProjectProfile } from "../packages/project-profiles/dist/index.js"
 import {
   captureT3Source,
@@ -9,19 +10,35 @@ import {
   T3Host,
   T3Journal,
   T3McpHttpTransport,
+  T3OperatorInbox,
   T3StdioTransport,
   T3WorkflowEngine,
+  t3OutcomeReport,
   verifyT3Candidate
 } from "../packages/t3-runtime/dist/index.js"
 
 const usage =
-  "Usage: node scripts/t3-coordinator.mjs <status|tick|complete|pause|freeze|resume|goal|schedule-disabled> --config /absolute/private/config.json [--workflow ID --assignment ID --wake EVENT_ID] [--reason TEXT]"
+  "Usage: node scripts/t3-coordinator.mjs <status|tick|complete|pause|freeze|resume|goal|schedule-disabled|context|excerpt|outcomes|budget|inbox> --config /absolute/private/config.json [--workflow ID --assignment ID --wake EVENT_ID] [--reason TEXT]"
 const [command, ...arguments_] = process.argv.slice(2)
 if (command === "--help" || command === "help") {
   console.log(usage)
   process.exit(0)
 }
-const allowed = new Set(["status", "tick", "complete", "pause", "freeze", "resume", "goal", "schedule-disabled"])
+const allowed = new Set([
+  "status",
+  "tick",
+  "complete",
+  "pause",
+  "freeze",
+  "resume",
+  "goal",
+  "schedule-disabled",
+  "context",
+  "excerpt",
+  "outcomes",
+  "budget",
+  "inbox"
+])
 if (!allowed.has(command) || arguments_.length % 2) {
   console.error(usage)
   process.exit(2)
@@ -30,7 +47,22 @@ const flags = new Map()
 for (let i = 0; i < arguments_.length; i += 2) {
   const key = arguments_[i],
     value = arguments_[i + 1]
-  if (!["--config", "--workflow", "--assignment", "--wake", "--reason"].includes(key) || flags.has(key) || !value)
+  if (
+    ![
+      "--config",
+      "--workflow",
+      "--assignment",
+      "--wake",
+      "--reason",
+      "--path",
+      "--start-line",
+      "--line-count",
+      "--max-bytes",
+      "--byte-offset"
+    ].includes(key) ||
+    flags.has(key) ||
+    !value
+  )
     throw new Error(usage)
   flags.set(key, value)
 }
@@ -68,7 +100,14 @@ const profile = config.profilePath
   ? validateProjectProfile(JSON.parse(readBounded(config.profilePath, 1024 * 1024)))
   : loadProjectProfile(config.profileId)
 const journal = new T3Journal(config.journalPath)
-const engine = new T3WorkflowEngine(journal, config.policy, resolveT3Personas(profile))
+const engine = new T3WorkflowEngine(
+  journal,
+  config.policy,
+  resolveT3Personas(profile),
+  Date.now,
+  config.candidatePolicy,
+  config.budgetPolicy
+)
 const host = new T3Host(
   config.transport === "stdio"
     ? new T3StdioTransport(process.stdin, process.stdout)
@@ -101,7 +140,34 @@ try {
   // PTY canonical mode truncates large JSON replies; raw mode also prevents echoing tool payloads.
   if (config.transport === "stdio" && process.stdin.isTTY) process.stdin.setRawMode(true)
   if (command === "status") output(coordinator.recoveryReport(config.projectKey))
-  else if (command === "goal")
+  else if (command === "inbox")
+    output(new T3OperatorInbox(journal, [...engine.personas.keys()]).inspect(config.projectKey))
+  else if (command === "outcomes")
+    output(t3OutcomeReport(journal, config.projectKey, { from: 0, to: Date.now(), asOf: Date.now() }))
+  else if (command === "budget")
+    output(
+      engine.budget?.explain(config.projectKey) ?? {
+        configured: false,
+        usage: engine.usage(config.projectKey),
+        billing: "unknown"
+      }
+    )
+  else if (command === "context" || command === "excerpt") {
+    const id = flags.get("--workflow"),
+      path = flags.get("--path")
+    if (!id || !path) throw new Error("context/excerpt require --workflow and --path")
+    const maxBytes = flags.has("--max-bytes") ? Number(flags.get("--max-bytes")) : undefined
+    output(
+      command === "context"
+        ? await coordinator.sourceContext(config.projectKey, id, [path], { maxBytes })
+        : await coordinator.sourceExcerpt(config.projectKey, id, path, {
+            maxBytes,
+            byteOffset: flags.has("--byte-offset") ? Number(flags.get("--byte-offset")) : undefined,
+            startLine: flags.has("--start-line") ? Number(flags.get("--start-line")) : undefined,
+            lineCount: flags.has("--line-count") ? Number(flags.get("--line-count")) : undefined
+          })
+    )
+  } else if (command === "goal")
     output({
       command: coordinator.goalCommand(),
       note: "Apply in the correctly bound provider thread. Goal creation is not an MCP method."
@@ -127,7 +193,7 @@ try {
     else if (command === "schedule-disabled")
       output(await coordinator.saveDisabledSchedule(lease, config.scheduleEveryMs ?? 60_000))
     else if (command === "tick") {
-      const content = readBounded(config.skillFile, 256 * 1024)
+      const content = loadSkillText(config.skillFile)
       const skill = { content, digest: createHash("sha256").update(content).digest("hex") }
       const source = captureT3Source(repository)
       coordinator.researchTick(lease, source, skill.digest)
@@ -182,6 +248,8 @@ try {
           await verifyT3Candidate({
             journal,
             lease,
+            engine,
+            workflowId: id,
             assignmentId,
             source: item.source,
             candidate: item.candidate,

@@ -1,5 +1,6 @@
 // New native budget evidence ledger, not an execution scheduler.
 import { createHash } from "node:crypto"
+import { reserveBudgetWindow, settleBudgetWindow } from "@autocode/governance-runtime"
 import {
   type NativeBudgetAmount,
   type NativeBudgetPolicy,
@@ -89,24 +90,24 @@ export class NativeBudgetLedger {
     for (const scope of ["project", "day", "workflow", "attempt"] as const) {
       const id = keys[scope],
         window = this.store.get<BudgetWindow>("budget-window", id) ?? { reserved: {}, consumed: {} }
-      for (const unit of units) {
-        const limit = this.policy.limits[scope][unit],
-          requested = input.amount[unit]
-        if (limit !== undefined && requested === undefined)
-          throw new Error(`Unknown ${unit} estimate cannot reserve capped ${scope} budget`)
-        if (requested === undefined) continue
-        const available =
-          limit === undefined
-            ? Infinity
-            : Math.max(0, limit - (input.safety ? 0 : (this.policy.safetyReserve[unit] ?? 0)))
-        if ((window.reserved[unit] ?? 0) + (window.consumed[unit] ?? 0) + requested > available)
-          throw new Error(`Native ${scope} ${unit} budget exhausted`)
-        window.reserved[unit] = (window.reserved[unit] ?? 0) + requested
+      let nextWindow: BudgetWindow
+      try {
+        nextWindow = reserveBudgetWindow(
+          window,
+          input.amount,
+          this.policy.limits[scope],
+          this.policy.safetyReserve,
+          Boolean(input.safety)
+        )
+      } catch (error) {
+        const message = (error as Error).message
+        if (message.endsWith(" budget exhausted")) throw new Error(`Native ${scope} ${message}`)
+        throw error
       }
       writes.push({
         kind: "budget-window",
         id,
-        value: window,
+        value: nextWindow,
         expectedVersion: this.store.version("budget-window", id)
       })
     }
@@ -154,16 +155,13 @@ export class NativeBudgetLedger {
     let exceeded = false
     for (const windowId of reservation.windows) {
       const window = this.store.get<BudgetWindow>("budget-window", windowId)!
-      for (const unit of units) {
-        if (actual[unit] === undefined) continue
-        window.reserved[unit] = Math.max(0, (window.reserved[unit] ?? 0) - (reservation.amount[unit] ?? 0))
-        window.consumed[unit] = (window.consumed[unit] ?? 0) + actual[unit]!
-        if (actual[unit]! > (reservation.amount[unit] ?? 0)) exceeded = true
-      }
+      const nextWindow = settleBudgetWindow(window, reservation.amount, actual)
+      if (units.some((unit) => actual[unit] !== undefined && actual[unit]! > (reservation.amount[unit] ?? 0)))
+        exceeded = true
       writes.push({
         kind: "budget-window",
         id: windowId,
-        value: window,
+        value: nextWindow,
         expectedVersion: this.store.version("budget-window", windowId)
       })
     }

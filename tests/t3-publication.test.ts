@@ -4,10 +4,12 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync 
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import {
+  candidateAuthorization,
   captureT3Source,
   digest,
   expectedPublicationCycle,
   T3_PUBLICATION_LIMITS as L,
+  protectedCoverage,
   publicationEffectId,
   publicationHash,
   publicationMetadata,
@@ -75,11 +77,44 @@ function fixture(notesSuffix = "") {
     }
   }
   const personas = resolveT3Personas(loadProjectProfile("minimal-repo"))
-  const engine = new T3WorkflowEngine(j, policy, personas, () => now)
+  const candidatePolicy = {
+    version: 1 as const,
+    authorityDigest: digest("fixture authority"),
+    rules: [
+      {
+        id: "fixture-verifier",
+        verifierPolicyDigest: digest({
+          image: `sha256:${"a".repeat(64)}`,
+          argv: ["/opt/autocode/verifier/check"],
+          timeoutMs: 1000,
+          maxSourceBytes: 4096,
+          maxFileBytes: 1024
+        })
+      }
+    ],
+    exemptions: []
+  }
+  const engine = new T3WorkflowEngine(j, policy, personas, () => now, candidatePolicy)
   const candidate = {
     revision: candidateSource.revision,
     treeDigest: digest({ revision: candidateSource.revision, files: candidateSource.files }),
     changedPaths: ["code.ts"],
+    committed: {
+      base: source.revision,
+      tree: git("rev-parse", "HEAD^{tree}"),
+      changes: [
+        {
+          path: "code.ts",
+          status: "M" as const,
+          oldMode: "100644",
+          newMode: "100644",
+          oldObject: source.files.find((f) => f.path === "code.ts")!.objectId,
+          newObject: candidateSource.files.find((f) => f.path === "code.ts")!.objectId
+        }
+      ],
+      changesDigest: digest("local fixture raw diff"),
+      riskReasons: []
+    },
     implementationTaskId: "task-implementation"
   }
   const verifierPolicy = {
@@ -130,13 +165,26 @@ function fixture(notesSuffix = "") {
     phase: "ready",
     board: "PR approved",
     admitted: true,
-    proposal: { scope: ["code.ts"], estimatedTokens: 1000, acceptance: ["all publication boundaries"] },
+    repairs: 0,
+    proposal: {
+      problem: "fixture",
+      risk: "low",
+      scope: ["code.ts"],
+      estimatedTokens: 1000,
+      acceptance: ["all publication boundaries"]
+    },
     candidate,
     verification: evidence,
     review: { ...review, taskId: "task-review" },
     assignments,
     designApproved: true
   }
+  w.authorization = candidateAuthorization(w, candidate, candidatePolicy)
+  w.authorization.coverage = protectedCoverage(w.authorization, candidate, candidatePolicy)
+  Object.assign(evidence, {
+    authorizationDigest: w.authorization.envelopeDigest,
+    coverageDigest: w.authorization.coverage.digest
+  })
   j.transaction(lease, () => {
     j.write("workflow", "workflow", w, 0)
     for (const a of assignments) {
@@ -179,7 +227,9 @@ function fixture(notesSuffix = "") {
   j.reserveEffect(lease, "verify:assignment-verification", "protected_verification", {
     source: source.digest,
     candidate,
-    policy: verifierPolicy
+    policy: verifierPolicy,
+    authorizationDigest: w.authorization.envelopeDigest,
+    coverageDigest: w.authorization.coverage.digest
   })
   j.markEffect(lease, "verify:assignment-verification", "prepared", "uncertain")
   j.markEffect(lease, "verify:assignment-verification", "uncertain", "confirmed", { evidence, receipt })
@@ -678,6 +728,45 @@ describe("fenced publication domain", () => {
       expect(f.engine.get("fixture", "workflow").value.phase).toBe("ready")
     })
   }
+  it("releases capacity only for fully confirmed publication with retained custody; Done still needs closure", () => {
+    const f = fixture(),
+      plan = f.publication.prepare(f.lease, f.identity)
+    for (let index = 0; index < 5; index++) {
+      begin(f, f.lease, plan, index)
+      terminal(f, f.lease, plan, index)
+      f.publication.observe(f.lease, plan, index, f.observation(index))
+    }
+    f.publication.settle(f.lease, plan, f.observation(4))
+    expect(() => f.engine.recordPublished(f.lease, "workflow", plan)).toThrow("Retained trusted owner custody")
+    f.publication.retainCustody(f.lease, plan, f.owner.attestation, f.owner.trustedPublicKey)
+    f.engine.recordPublished(f.lease, "workflow", plan)
+    expect(f.engine.get("fixture", "workflow").value).toMatchObject({
+      phase: "published",
+      board: "PR approved",
+      admitted: true
+    })
+    expect(publicationReservations(f.j, "fixture")).toEqual([])
+    f.engine.recordPublished(f.lease, "workflow", plan)
+    const publishedEvents = f.j.db
+      .prepare("SELECT count(*) AS n FROM events WHERE kind='t3.workflow.published'")
+      .get()!.n
+    expect(publishedEvents).toBe(1)
+    f.engine.recordClosure(f.lease, "workflow", {
+      candidateRevision: f.identity.revision,
+      mergedRevision: "f".repeat(40),
+      closed: true,
+      evidence: "local fixture only"
+    })
+    expect(f.engine.get("fixture", "workflow").value.phase).toBe("done")
+  })
+  it("never counts disabled-unsent settlement as successful publication", () => {
+    const f = fixture(),
+      plan = f.publication.prepare(f.lease, f.identity)
+    f.publication.retainCustody(f.lease, plan, f.owner.attestation, f.owner.trustedPublicKey)
+    f.publication.settle(f.lease, plan)
+    expect(() => f.engine.recordPublished(f.lease, "workflow", plan)).toThrow("Disabled-unsent")
+    expect(f.engine.get("fixture", "workflow").value.phase).toBe("ready")
+  })
   it("blocks pause, freeze, expiry and owner replacement between operations", () => {
     for (const mode of ["paused", "frozen"] as const) {
       const f = fixture(),
@@ -694,7 +783,13 @@ describe("fenced publication domain", () => {
     cleanups.push(() => successor.close())
     const lease = successor.acquire("fixture", 3600_000)!
     expect(() => terminal(f, f.lease, plan, 0)).toThrow("ownership")
-    const engine = new T3WorkflowEngine(successor, f.engine.policy, [...f.engine.personas.values()])
+    const engine = new T3WorkflowEngine(
+      successor,
+      f.engine.policy,
+      [...f.engine.personas.values()],
+      Date.now,
+      f.engine.candidatePolicy
+    )
     const p = new T3Publication(engine)
     expect(() => p.terminalSender(lease, plan, 0, undefined as any)).toThrow("termination custody")
     expect(() => p.begin(lease, plan, 0, invocation(f, plan, 0))).toThrow("Invalid original sender")
@@ -1236,7 +1331,13 @@ describe("original sender termination and exact release metadata", () => {
     const j = new T3Journal(f.j.path, f.time)
     cleanups.push(() => j.close())
     const lease = j.acquire("fixture", 3600_000)!,
-      engine = new T3WorkflowEngine(j, f.engine.policy, [...f.engine.personas.values()], f.time)
+      engine = new T3WorkflowEngine(
+        j,
+        f.engine.policy,
+        [...f.engine.personas.values()],
+        f.time,
+        f.engine.candidatePolicy
+      )
     const p = new T3Publication(engine, f.time)
     p.terminalSender(lease, plan, 0, valid)
     p.observe(lease, plan, 0, f.observation(0))

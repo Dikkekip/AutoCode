@@ -1,23 +1,12 @@
+import { decideResolutionDuplicate, problemIdentity } from "@autocode/governance-runtime"
 // New: bounded deterministic problem/evidence decisions, with privileged reversible overrides.
 import type { NativeProposal } from "@openclaw/domain"
 import { nativeGovernanceDigest as digest, type NativeHumanAuthority, requireNativeHuman } from "./governance.js"
 import type { NativeEvidenceStore } from "./store.js"
 
-const words = (value: string) =>
-  value
-    .toLowerCase()
-    .match(/[\p{L}\p{N}]+/gu)
-    ?.filter((word) => !["a", "an", "the", "in", "on", "to", "of", "for", "is", "are"].includes(word))
-    .sort()
-    .join(" ") ?? ""
-const scope = (proposal: NativeProposal) => [...proposal.allowedPaths].sort()
 export function nativeDuplicateIdentity(proposal: NativeProposal) {
   if (!proposal.quality) return null
-  return digest({
-    problem: words(proposal.quality.problem),
-    workflow: words(proposal.quality.userWorkflow),
-    scope: scope(proposal)
-  })
+  return problemIdentity(proposal.quality.problem, proposal.quality.userWorkflow, proposal.allowedPaths)
 }
 export function allowNativeDuplicateOverride(
   store: NativeEvidenceStore,
@@ -58,24 +47,12 @@ export function decideNativeDuplicate(
       "SELECT id,data FROM native_records WHERE kind='proposal' AND updated_at>=? ORDER BY updated_at DESC,id LIMIT 129"
     )
     .all(now - windowHours * 3600000)
-  let compared = 0,
-    reopened = false
-  for (const row of rows.slice(0, 128)) {
-    if (String(row.id) === proposalId) continue
+  const history = rows.slice(0, 128).flatMap((row) => {
+    if (String(row.id) === proposalId) return []
     const other = JSON.parse(String(row.data)) as { proposal: NativeProposal }
-    if (!other.proposal?.quality) continue
-    compared++
-    if (!identity || nativeDuplicateIdentity(other.proposal) !== identity) continue
-    if (
-      digest(Object.entries(other.proposal.quality.evidenceHashes).sort()) !==
-      digest(Object.entries(proposal.quality!.evidenceHashes).sort())
-    ) {
-      reopened = true
-      continue
-    }
+    if (!other.proposal?.quality) return []
     const decision = store.get<{ outcome: string; workflowId?: string }>("decision", String(row.id))
-    if (!decision) continue
-    const workflowId = decision.workflowId
+    const workflowId = decision?.workflowId
     const workflow = workflowId ? store.get<{ lifecycle?: { state: string } }>("workflow", workflowId) : null
     const reversal =
       workflowId &&
@@ -84,26 +61,22 @@ export function decideNativeDuplicate(
           "SELECT 1 FROM native_events WHERE subject=? AND kind IN ('workflow.regression','workflow.rolled-back') LIMIT 1"
         )
         .get(workflowId)
-    if (reversal || workflow?.lifecycle?.state === "cancelled") {
-      reopened = true
-      continue
-    }
-    const result = {
-      version: 1,
-      suppress: true,
-      reason: "same_problem_scope_and_evidence",
-      matchingProposalId: String(row.id),
-      compared,
-      truncated: rows.length > 128
-    }
-    store.put("dedupe-decision", proposalId, result)
-    return result
-  }
+    return [
+      {
+        id: String(row.id),
+        identity: nativeDuplicateIdentity(other.proposal)!,
+        evidenceDigest: digest(Object.entries(other.proposal.quality.evidenceHashes).sort()),
+        resolved: !!decision,
+        reversed: !!reversal || workflow?.lifecycle?.state === "cancelled"
+      }
+    ]
+  })
   const result = {
-    version: 1,
-    suppress: false,
-    reason: reopened ? "changed_evidence_or_reversed_resolution" : "no_proven_duplicate",
-    compared,
+    ...decideResolutionDuplicate(
+      identity ?? "",
+      digest(Object.entries(proposal.quality?.evidenceHashes ?? {}).sort()),
+      history
+    ),
     truncated: rows.length > 128
   }
   store.put("dedupe-decision", proposalId, result)

@@ -246,6 +246,10 @@ export class T3Journal {
     if (result.changes !== 1) throw new T3OwnershipLost("Cannot release an expired or replaced lease")
   }
 
+  assertOutsideTransaction(): void {
+    if (this.transactionLease) throw new Error("Governance preflight requires no open journal transaction")
+  }
+
   transaction<T>(lease: T3Lease, action: () => T): T {
     if (this.transactionLease) throw new Error("Nested journal transaction is not supported")
     this.db.exec("BEGIN IMMEDIATE")
@@ -302,27 +306,31 @@ export class T3Journal {
   }
 
   reserveEffect(lease: T3Lease, id: string, tool: string, arguments_: Record<string, unknown>): T3Effect {
-    return this.transaction(lease, () => {
-      const payloadHash = digest({ projectId: lease.projectId, tool, arguments: arguments_ })
-      const row = this.db.prepare("SELECT payload_hash,data FROM effects WHERE id=?").get(id)
-      if (row) {
-        if (row.payload_hash !== payloadHash) throw new Error("Effect identity reused with different payload")
-        return JSON.parse(String(row.data)) as T3Effect
-      }
-      const effect: T3Effect = {
-        id,
-        projectId: lease.projectId,
-        tool,
-        arguments: arguments_,
-        status: "prepared",
-        result: null
-      }
-      this.db
-        .prepare("INSERT INTO effects(id,project,payload_hash,data) VALUES(?,?,?,?)")
-        .run(id, lease.projectId, payloadHash, JSON.stringify(effect))
-      this.event("effect.prepared", id, { tool, payloadHash })
-      return effect
-    })
+    return this.transaction(lease, () => this.reserveEffectInTransaction(id, tool, arguments_))
+  }
+
+  /** Compose effect preparation with assignment, budgets and audit in ONE fenced transaction. */
+  reserveEffectInTransaction(id: string, tool: string, arguments_: Record<string, unknown>): T3Effect {
+    const lease = this.requireTransaction()
+    const payloadHash = digest({ projectId: lease.projectId, tool, arguments: arguments_ })
+    const row = this.db.prepare("SELECT payload_hash,data FROM effects WHERE id=?").get(id)
+    if (row) {
+      if (row.payload_hash !== payloadHash) throw new Error("Effect identity reused with different payload")
+      return JSON.parse(String(row.data)) as T3Effect
+    }
+    const effect: T3Effect = {
+      id,
+      projectId: lease.projectId,
+      tool,
+      arguments: arguments_,
+      status: "prepared",
+      result: null
+    }
+    this.db
+      .prepare("INSERT INTO effects(id,project,payload_hash,data) VALUES(?,?,?,?)")
+      .run(id, lease.projectId, payloadHash, JSON.stringify(effect))
+    this.event("effect.prepared", id, { tool, payloadHash })
+    return effect
   }
 
   effect(id: string): T3Effect | null {
@@ -356,6 +364,10 @@ export class T3Journal {
       this.db.prepare("UPDATE effects SET data=? WHERE id=?").run(JSON.stringify({ ...effect, status, result }), id)
       this.event(`effect.${status}`, id, { result })
     })
+  }
+
+  assertTransaction(projectId: string): void {
+    if (this.requireTransaction().projectId !== projectId) throw new Error("Transaction project mismatch")
   }
 
   private requireTransaction(): T3Lease {

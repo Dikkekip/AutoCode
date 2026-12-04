@@ -658,6 +658,8 @@ export class T3TurnDriver {
         const result = await verifyT3Candidate({
           journal: this.engine.journal,
           lease,
+          engine: this.engine,
+          workflowId: input.workflowId,
           assignmentId: input.assignmentId,
           source: settledWorkflow.source,
           candidate: settledWorkflow.candidate,

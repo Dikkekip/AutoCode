@@ -3,6 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import {
+  approveT3DispatchPolicy,
   captureT3Source,
   digest,
   resolveT3Personas,
@@ -116,6 +117,23 @@ it("launches the shipped profile through admission and a lane-authorized impleme
       model: "fixture-model",
       options: {}
     }
+    const cliJournal = new T3Journal(config.journalPath)
+    const cliLease = cliJournal.acquire(config.projectKey)!
+    const cliEngine = new T3WorkflowEngine(cliJournal, config.policy, resolveT3Personas(profile))
+    approveT3DispatchPolicy(
+      cliJournal,
+      cliLease,
+      {
+        version: 1,
+        policyDigest: cliEngine.policyDigest,
+        mode: "compatibility",
+        rationale: "Explicit legacy executable fixture"
+      },
+      [...cliEngine.personas.keys()],
+      (binding) => ({ binding, operatorId: "fixture-operator", rationale: "Controlled fixture" })
+    )
+    cliJournal.release(cliLease)
+    cliJournal.close()
     const configPath = join(directory, "config.json")
     writeFileSync(configPath, JSON.stringify(config), { mode: 0o600 })
     const names: string[] = []

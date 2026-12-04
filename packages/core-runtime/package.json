@@ -27,6 +27,7 @@
     "@openclaw/project-profiles": "workspace:*",
     "@openclaw/telemetry": "workspace:*",
     "@openclaw/evaluation": "workspace:*",
-    "@openclaw/memory-runtime": "workspace:*"
+    "@openclaw/memory-runtime": "workspace:*",
+    "@autocode/governance-runtime": "workspace:*"
   }
 }

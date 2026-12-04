@@ -1,12 +1,8 @@
 // Mode authorization is policy, never a prompt convention or a task-count threshold.
 import { readFileSync } from "node:fs"
 import { isAbsolute } from "node:path"
-import {
-  type NativeAutonomyPolicy,
-  type NativePromotionMode,
-  nativeCoderAgentIds,
-  nativePolicyDigest
-} from "@openclaw/domain"
+import { governanceModeAllows } from "@autocode/governance-runtime"
+import { type NativeAutonomyPolicy, nativeCoderAgentIds, nativePolicyDigest } from "@openclaw/domain"
 import { validateNativeCanaryReport } from "./canary-evidence.js"
 import { nativeContentDigest } from "./provenance.js"
 export type NativeModeAction =
@@ -19,26 +15,8 @@ export type NativeModeAction =
   | "release"
   | "deploy"
   | "rollback"
-const rank: Record<NativePromotionMode, number> = {
-  observe: 0,
-  propose: 1,
-  "implement-human-review": 2,
-  "staging-canary": 3,
-  "application-release": 4
-}
-const required: Record<NativeModeAction, number> = {
-  inspect: 0,
-  investigate: 1,
-  propose: 1,
-  implement: 2,
-  verify: 2,
-  review: 2,
-  release: 3,
-  deploy: 3,
-  rollback: 3
-}
 export function nativeModeAllows(policy: NativeAutonomyPolicy, action: NativeModeAction): boolean {
-  return rank[policy.mode ?? "observe"] >= required[action]
+  return governanceModeAllows(policy.mode ?? "observe", action)
 }
 export function assertNativeMode(policy: NativeAutonomyPolicy, action: NativeModeAction): void {
   if (!nativeModeAllows(policy, action))
