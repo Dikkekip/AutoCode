@@ -1,11 +1,11 @@
-import { execFileSync } from "node:child_process"
+import { execFileSync, spawn } from "node:child_process"
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs"
-import { dirname, isAbsolute, join } from "node:path"
+import { dirname, isAbsolute, join, relative, resolve } from "node:path"
 import { type DockerSandboxReceipt, executeDockerSandboxedCommand } from "@openclaw/os-adapters"
 import type { T3Journal, T3Lease } from "./journal.js"
 import { digest } from "./personas.js"
 import { assertT3CurrentSource, assertT3Source, captureT3Source, type T3Source } from "./source.js"
-import type { T3Candidate, T3Verification } from "./workflow.js"
+import type { T3Candidate, T3Verification, T3VerificationCommandEvidence } from "./workflow.js"
 
 function git(repository: string, args: string[], buffer = 16 * 1024 * 1024): Buffer {
   return execFileSync("git", ["--no-optional-locks", "-C", repository, ...args], {
@@ -191,6 +191,329 @@ export async function verifyT3Candidate(input: {
     return { evidence, receipt }
   } finally {
     // Cleanup only our generated source directory; retained journal receipts survive its removal.
+    rmSync(workspace, { recursive: true, force: true })
+  }
+}
+
+export interface T3DiffContext {
+  baseRevision: string
+  candidateRevision: string
+  changedPaths: string[]
+  stat: string
+  diff: string
+  truncated: boolean
+}
+
+/** Collect a bounded committed diff summary between base source and candidate revision. */
+export function collectT3DiffContext(source: T3Source, candidate: T3Candidate, maxDiffBytes = 24_000): T3DiffContext {
+  assertT3Source(source)
+  const stat = git(source.repository, [
+    "diff",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--stat=100,80",
+    source.revision,
+    candidate.revision,
+    "--"
+  ]).toString("utf8")
+  const rawDiff = git(source.repository, [
+    "diff",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--unified=3",
+    source.revision,
+    candidate.revision,
+    "--"
+  ]).toString("utf8")
+  const truncated = Buffer.byteLength(rawDiff, "utf8") > maxDiffBytes
+  const diff = truncated
+    ? `${Buffer.from(rawDiff, "utf8").subarray(0, maxDiffBytes).toString("utf8")}\n... [diff truncated at ${maxDiffBytes} bytes]`
+    : rawDiff
+  return {
+    baseRevision: source.revision,
+    candidateRevision: candidate.revision,
+    changedPaths: [...candidate.changedPaths],
+    stat: stat.trim(),
+    diff,
+    truncated
+  }
+}
+
+export interface T3CommandVerifierStep {
+  name: string
+  argv: string[]
+  /** Optional relative subdirectory inside the exported candidate workspace. */
+  cwd?: string
+  timeoutMs?: number
+}
+
+export interface T3CommandVerifierPolicy {
+  mode: "command"
+  workspaceMode?: "exported-blobs" | "clean-worktree"
+  commands: T3CommandVerifierStep[]
+  timeoutMs: number
+  maxSourceBytes: number
+  maxFileBytes: number
+  maxOutputBytes?: number
+  /** Optional extra environment variable names copied from the host process (never secrets by default). */
+  allowEnv?: string[]
+}
+
+export interface T3CommandVerifierResult {
+  evidence: T3Verification
+  commands: T3VerificationCommandEvidence[]
+}
+
+function appendBounded(current: string, chunk: Buffer, limit: number): string {
+  const next = current + chunk.toString("utf8")
+  if (Buffer.byteLength(next, "utf8") <= limit) return next
+  return Buffer.from(next, "utf8").subarray(-limit).toString("utf8")
+}
+
+async function runBoundedCommand(input: {
+  name: string
+  argv: string[]
+  cwd: string
+  timeoutMs: number
+  maxOutputBytes: number
+  env: NodeJS.ProcessEnv
+  signal?: AbortSignal
+}): Promise<T3VerificationCommandEvidence> {
+  const startedAt = Date.now()
+  return await new Promise<T3VerificationCommandEvidence>((resolvePromise, rejectPromise) => {
+    const [executable, ...args] = input.argv
+    const child = spawn(executable!, args, {
+      cwd: input.cwd,
+      env: input.env,
+      detached: true,
+      stdio: ["ignore", "pipe", "pipe"]
+    })
+    let stdoutTail = ""
+    let stderrTail = ""
+    let timedOut = false
+    let settled = false
+
+    const killTree = () => {
+      if (child.pid !== undefined) {
+        try {
+          process.kill(-child.pid, "SIGKILL")
+        } catch {
+          try {
+            child.kill("SIGKILL")
+          } catch {
+            // Process already exited.
+          }
+        }
+      }
+    }
+
+    const timer = setTimeout(() => {
+      timedOut = true
+      killTree()
+    }, input.timeoutMs)
+
+    const onAbort = () => {
+      timedOut = true
+      killTree()
+    }
+    input.signal?.addEventListener("abort", onAbort, { once: true })
+
+    child.stdout?.on("data", (chunk: Buffer) => {
+      stdoutTail = appendBounded(stdoutTail, chunk, input.maxOutputBytes)
+    })
+    child.stderr?.on("data", (chunk: Buffer) => {
+      stderrTail = appendBounded(stderrTail, chunk, input.maxOutputBytes)
+    })
+    child.on("error", (error) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      input.signal?.removeEventListener("abort", onAbort)
+      rejectPromise(error)
+    })
+    child.on("close", (code, sig) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      input.signal?.removeEventListener("abort", onAbort)
+      resolvePromise({
+        name: input.name,
+        argv: [...input.argv],
+        exitCode: typeof code === "number" ? code : sig ? 128 : 1,
+        durationMs: Math.max(0, Date.now() - startedAt),
+        timedOut,
+        stdoutTail,
+        stderrTail
+      })
+    })
+  })
+}
+
+/**
+ * Host-run command verifier over an isolated exact-commit candidate snapshot.
+ * Explicitly stamped isolation: "exported-command" (distinct from Docker "protected").
+ * Never trusts dirty worktrees or worker-reported test claims.
+ */
+export async function verifyT3CandidateCommands(input: {
+  journal: T3Journal
+  lease: T3Lease
+  assignmentId: string
+  source: T3Source
+  candidate: T3Candidate
+  policy: T3CommandVerifierPolicy
+  privateRoot: string
+  signal?: AbortSignal
+}): Promise<T3CommandVerifierResult> {
+  const { journal, lease, assignmentId, source, candidate, privateRoot } = input
+  const policy = structuredClone(input.policy)
+  assertT3Source(source)
+  if (policy.mode !== "command" || !Array.isArray(policy.commands) || !policy.commands.length)
+    throw new Error("Command verifier requires at least one structured verification command")
+  const workspaceMode = policy.workspaceMode ?? "exported-blobs"
+  if (!["exported-blobs", "clean-worktree"].includes(workspaceMode))
+    throw new Error("Unsupported command verifier workspaceMode")
+  for (const step of policy.commands) {
+    if (
+      typeof step.name !== "string" ||
+      !step.name.trim() ||
+      !Array.isArray(step.argv) ||
+      !step.argv.length ||
+      step.argv.some((arg) => typeof arg !== "string" || !arg || arg.includes("\0"))
+    )
+      throw new Error("Invalid command verifier step")
+    if (step.cwd !== undefined && (isAbsolute(step.cwd) || step.cwd.includes("\0") || step.cwd.includes("..")))
+      throw new Error("Command verifier cwd must be workspace-relative")
+    if (
+      step.timeoutMs !== undefined &&
+      (!Number.isSafeInteger(step.timeoutMs) || step.timeoutMs < 1 || step.timeoutMs > 600_000)
+    )
+      throw new Error("Invalid command verifier step timeout")
+  }
+  for (const [key, maximum] of [
+    ["timeoutMs", 600_000],
+    ["maxSourceBytes", 1024 * 1024 * 1024],
+    ["maxFileBytes", 64 * 1024 * 1024]
+  ] as const)
+    if (!Number.isSafeInteger(policy[key]) || policy[key] < 1 || policy[key] > maximum)
+      throw new Error(`Invalid verifier ${key}`)
+  const maxOutputBytes = policy.maxOutputBytes ?? 16_384
+  if (!Number.isSafeInteger(maxOutputBytes) || maxOutputBytes < 256 || maxOutputBytes > 1024 * 1024)
+    throw new Error("Invalid verifier maxOutputBytes")
+  if (!isAbsolute(privateRoot) || realpathSync(privateRoot) !== privateRoot)
+    throw new Error("Canonical private verifier directory required")
+  const privateDirectory = statSync(privateRoot)
+  if (
+    !privateDirectory.isDirectory() ||
+    privateDirectory.uid !== process.getuid?.() ||
+    (privateDirectory.mode & 0o077) !== 0
+  )
+    throw new Error("Verifier directory must be owned by this user and private (0700)")
+  const totalBudgetMs = policy.commands.reduce((sum, step) => sum + (step.timeoutMs ?? policy.timeoutMs), 0)
+  journal.assertOwner(lease, Math.min(totalBudgetMs, 600_000) + 15_000)
+  const snapshot = captureT3Source(source.repository, candidate.revision)
+  if (treeDigest(snapshot) !== candidate.treeDigest) throw new Error("Candidate tree changed before verification")
+  if (snapshot.files.length > 20_000) throw new Error("Verifier source export exceeds file count budget")
+  if (workspaceMode === "exported-blobs" && snapshot.files.some((file) => !["100644", "100755"].includes(file.mode)))
+    throw new Error("Verifier cannot safely export symlinks or submodules in exported-blobs mode")
+
+  const effectId = `verify:${assignmentId}`
+  const effect = journal.reserveEffect(lease, effectId, "command_verification", {
+    source: source.digest,
+    candidate,
+    policy
+  })
+  if (effect.status !== "prepared")
+    throw new Error("Verification already attempted; reconcile retained evidence before a new attempt")
+
+  const workspace = mkdtempSync(join(privateRoot, "cmd-verify-"))
+  let worktreeAttached = false
+  try {
+    if (workspaceMode === "exported-blobs") {
+      let total = 0
+      for (const file of snapshot.files) {
+        const size = Number(git(source.repository, ["cat-file", "-s", file.objectId]).toString().trim())
+        total += size
+        if (!Number.isSafeInteger(size) || size < 0 || size > policy.maxFileBytes || total > policy.maxSourceBytes)
+          throw new Error("Verifier source export exceeds size budget")
+        const destination = join(workspace, file.path)
+        mkdirSync(dirname(destination), { recursive: true, mode: 0o700 })
+        writeFileSync(
+          destination,
+          git(source.repository, ["cat-file", "blob", file.objectId], policy.maxFileBytes + 1),
+          {
+            mode: file.mode === "100755" ? 0o700 : 0o600,
+            flag: "wx"
+          }
+        )
+      }
+    } else {
+      git(source.repository, ["worktree", "add", "--detach", workspace, candidate.revision])
+      worktreeAttached = true
+    }
+
+    journal.markEffect(lease, effectId, "prepared", "uncertain")
+    const baseEnv: NodeJS.ProcessEnv = {
+      PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
+      HOME: workspace,
+      TMPDIR: workspace,
+      CI: "true",
+      GIT_TERMINAL_PROMPT: "0",
+      GIT_NO_REPLACE_OBJECTS: "1"
+    }
+    for (const key of policy.allowEnv ?? []) {
+      if (process.env[key] !== undefined) baseEnv[key] = process.env[key]
+    }
+
+    const commandResults: T3VerificationCommandEvidence[] = []
+    let allPassed = true
+    for (const step of policy.commands) {
+      const stepCwd = step.cwd ? resolve(workspace, step.cwd) : workspace
+      const rel = relative(workspace, stepCwd)
+      if (rel.startsWith("..") || isAbsolute(rel)) throw new Error("Command verifier cwd escaped workspace")
+      const result = await runBoundedCommand({
+        name: step.name,
+        argv: step.argv,
+        cwd: stepCwd,
+        timeoutMs: step.timeoutMs ?? policy.timeoutMs,
+        maxOutputBytes,
+        env: baseEnv,
+        ...(input.signal ? { signal: input.signal } : {})
+      })
+      commandResults.push(result)
+      if (result.exitCode !== 0 || result.timedOut) {
+        allPassed = false
+        break
+      }
+    }
+
+    const evidence: T3Verification = {
+      revision: candidate.revision,
+      treeDigest: candidate.treeDigest,
+      policyDigest: digest(policy),
+      receiptDigest: digest({ candidate, commands: commandResults }),
+      isolation: "exported-command",
+      passed: allPassed,
+      commands: commandResults
+    }
+    journal.transaction(lease, () => {
+      const previous = journal.read(lease.projectId, "verification-receipt", assignmentId)
+      journal.write(
+        "verification-receipt",
+        assignmentId,
+        { candidate, policy, commands: commandResults, evidence },
+        previous?.version ?? 0
+      )
+    })
+    journal.markEffect(lease, effectId, "uncertain", "confirmed", { evidence, commands: commandResults })
+    return { evidence, commands: commandResults }
+  } finally {
+    if (worktreeAttached) {
+      try {
+        git(source.repository, ["worktree", "remove", "--force", workspace])
+      } catch {
+        // Fallback to direct rmSync below.
+      }
+    }
     rmSync(workspace, { recursive: true, force: true })
   }
 }

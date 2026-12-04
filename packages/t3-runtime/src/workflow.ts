@@ -35,8 +35,9 @@ export interface T3Assignment {
   revision: string
   taskId: string | null
   runId: string | null
-  status: "prepared" | "running" | "completed" | "failed" | "cancelled"
+  status: "prepared" | "running" | "completed" | "failed" | "cancelled" | "invalid"
   resultApplied: boolean
+  rejectionReason?: string
 }
 export interface T3Candidate {
   revision: string
@@ -44,13 +45,38 @@ export interface T3Candidate {
   changedPaths: string[]
   implementationTaskId: string
 }
+export interface T3VerificationCommandEvidence {
+  name: string
+  argv: string[]
+  exitCode: number
+  durationMs: number
+  timedOut: boolean
+  stdoutTail: string
+  stderrTail: string
+}
 export interface T3Verification {
   revision: string
   treeDigest: string
   policyDigest: string
   receiptDigest: string
   passed: boolean
-  isolation: "protected"
+  isolation: "protected" | "exported-command"
+  commands?: T3VerificationCommandEvidence[]
+}
+export interface T3PullRequest {
+  url: string
+  number: number
+  branch: string
+  headSha: string
+  state: "open" | "merged" | "closed"
+  ciStatus?: "pending" | "passed" | "failed"
+  reviewDecision?: string
+  linkedAt: number
+}
+export interface T3WorkflowIntake {
+  source: "research" | "operator" | "issue"
+  externalKey?: string
+  submittedBy?: string
 }
 export interface T3ReviewFinding {
   severity: "P0" | "P1" | "P2" | "P3"
@@ -116,6 +142,9 @@ export interface T3Workflow {
     verification: T3Verification | null
     review: (T3Review & { taskId: string }) | null
   } | null
+  pullRequest?: T3PullRequest | null
+  intake?: T3WorkflowIntake
+  invalidAttempts?: number
 }
 export interface T3Policy {
   goal: string
@@ -124,6 +153,7 @@ export interface T3Policy {
   maxDispatches: number
   estimatedTokenBudget: number
   maxRepairs: number
+  maxInvalidRetries?: number
   deadline: number
   rolePersonas: Record<T3Role, string[]>
 }
@@ -191,6 +221,11 @@ export class T3WorkflowEngine {
     for (const key of ["maxAdmitted", "maxDispatches", "estimatedTokenBudget", "deadline"] as const)
       positive(policy[key], key)
     if (!Number.isSafeInteger(policy.maxRepairs) || policy.maxRepairs < 0) throw new Error("Invalid repair budget")
+    if (
+      policy.maxInvalidRetries !== undefined &&
+      (!Number.isSafeInteger(policy.maxInvalidRetries) || policy.maxInvalidRetries < 0)
+    )
+      throw new Error("Invalid malformed-result retry budget")
     if (!policy.lanes.length || new Set(policy.lanes).size !== policy.lanes.length)
       throw new Error("Unique project lanes required")
     for (const role of [
@@ -322,7 +357,12 @@ export class T3WorkflowEngine {
         implementation.some((a) => a.personaId === assignment.personaId)
       )
         throw new Error("Implementation must have independent verification, review and release personas")
-      if (assignment.role === "planner" && assignment.personaId === item.researchPersonaId)
+      if (
+        assignment.role === "planner" &&
+        item.intake?.source !== "operator" &&
+        item.intake?.source !== "issue" &&
+        assignment.personaId === item.researchPersonaId
+      )
         throw new Error("Planner admission must be independent from the proposing persona")
       if (
         assignment.role === "implementation" &&
@@ -585,7 +625,7 @@ export class T3WorkflowEngine {
       this.completed(item, assignmentId, "verification")
       if (
         typeof evidence.passed !== "boolean" ||
-        evidence.isolation !== "protected" ||
+        (evidence.isolation !== "protected" && evidence.isolation !== "exported-command") ||
         evidence.revision !== item.candidate?.revision ||
         evidence.treeDigest !== item.candidate.treeDigest
       )
@@ -594,7 +634,20 @@ export class T3WorkflowEngine {
       hex(evidence.receiptDigest, "verification receipt", "64")
       item.verification = structuredClone(evidence)
       if (evidence.passed) this.move(item, "review")
-      else this.repair(item, "Protected verification failed")
+      else {
+        const failedCommands = (evidence.commands ?? [])
+          .filter((cmd) => cmd.exitCode !== 0 || cmd.timedOut)
+          .map((cmd) => `${cmd.name} (exit ${cmd.exitCode}${cmd.timedOut ? ", timed out" : ""})`)
+          .join(", ")
+        this.repair(
+          item,
+          failedCommands
+            ? `${evidence.isolation === "protected" ? "Protected" : "Command"} verification failed: ${failedCommands}`
+            : evidence.isolation === "protected"
+              ? "Protected verification failed"
+              : "Host verification failed"
+        )
+      }
     })
   }
 
@@ -685,6 +738,227 @@ export class T3WorkflowEngine {
     })
   }
 
+  /**
+   * Direct operator or issue-tracker intake into AutoCode's governed lifecycle.
+   * Enforces identical scope, lane, duplicate, dependency, capacity and budget rules.
+   */
+  intakeProposal(
+    lease: T3Lease,
+    id: string,
+    proposal: T3Proposal,
+    source: T3Source,
+    options?: { autoAdmit?: boolean; sourceKind?: "operator" | "issue"; externalKey?: string; submittedBy?: string }
+  ): T3Workflow {
+    nonempty(id, "Workflow ID")
+    assertT3Source(source)
+    for (const field of ["title", "problem", "goal", "lane"] as const) nonempty(proposal[field], field)
+    positive(proposal.estimatedTokens, "Proposal estimate")
+    if (!this.policy.lanes.includes(proposal.lane)) throw new Error("Proposal lane is not authorized")
+    if (!Array.isArray(proposal.scope) || !proposal.scope.length) throw new Error("Proposal scope required")
+    for (const path of proposal.scope) sourcePath(path)
+    if (!Array.isArray(proposal.acceptance) || !proposal.acceptance.length)
+      throw new Error("Acceptance criteria required")
+    for (const criterion of proposal.acceptance) nonempty(criterion, "Acceptance criterion")
+    if (
+      !["low", "medium", "high"].includes(proposal.risk) ||
+      !Array.isArray(proposal.dependencies) ||
+      proposal.dependencies.some((s) => typeof s !== "string" || !s || s === id)
+    )
+      throw new Error("Invalid proposal risk or dependencies")
+    const inspectedPaths = proposal.inspectedPaths.length ? proposal.inspectedPaths : [source.files[0]!.path]
+    if (inspectedPaths.some((path) => !source.files.some((file) => file.path === sourcePath(path))))
+      throw new Error("Proposal inspectedPaths must belong to captured source")
+    return this.journal.transaction(lease, () => {
+      this.assertRunning(lease)
+      const prior = this.journal.read<T3Workflow>(lease.projectId, "workflow", id)
+      if (prior) {
+        if (prior.value.policyDigest !== this.policyDigest)
+          throw new Error("Workflow policy changed; use a new workflow identity")
+        return prior.value
+      }
+      const fingerprint = digest({
+        sourceRevision: source.revision,
+        problem: proposal.problem.trim().toLowerCase(),
+        lane: proposal.lane,
+        scope: [...new Set(proposal.scope)].sort()
+      })
+      const item: T3Workflow = {
+        id,
+        policyDigest: this.policyDigest,
+        source: structuredClone(source),
+        research: { inspectedPaths: [...inspectedPaths], conclusion: "proposal", summary: proposal.problem },
+        researchPersonaId: options?.submittedBy ?? options?.sourceKind ?? "operator",
+        phase: "planner",
+        board: "Planning",
+        proposal: structuredClone({ ...proposal, inspectedPaths }),
+        fingerprint,
+        assignments: [],
+        candidate: null,
+        verification: null,
+        review: null,
+        designApproved: false,
+        repairs: 0,
+        reason: options?.autoAdmit ? "Operator-admitted intake" : "Submitted for planner review",
+        admitted: false,
+        mergedRevision: null,
+        repairFrom: null,
+        pullRequest: null,
+        intake: {
+          source: options?.sourceKind ?? "operator",
+          ...(options?.externalKey ? { externalKey: options.externalKey } : {}),
+          ...(options?.submittedBy ? { submittedBy: options.submittedBy } : {})
+        },
+        invalidAttempts: 0
+      }
+      if (options?.autoAdmit) {
+        if (proposal.goal !== this.policy.goal) throw new Error("Proposal does not address current project goal")
+        const others = this.journal.list<T3Workflow>(lease.projectId, "workflow").map((row) => row.value)
+        if (
+          others.some(
+            (other) => other.fingerprint === item.fingerprint && !["rejected", "cancelled"].includes(other.phase)
+          )
+        )
+          throw new Error("Duplicate proposal")
+        for (const dependency of proposal.dependencies)
+          if (!others.some((other) => other.id === dependency && other.phase === "done"))
+            throw new Error("Unclosed dependency")
+        const reservations = publicationReservations(this.journal, lease.projectId)
+        const reservedIds = new Set(reservations.map((r) => r.identity.workflowId))
+        const active = others.filter((other) => (other.admitted && !terminal(other.phase)) || reservedIds.has(other.id))
+        if (active.length >= this.policy.maxAdmitted) throw new Error("Project admission capacity reached")
+        if (active.some((other) => other.proposal!.scope.some((a) => proposal.scope.some((b) => overlap(a, b)))))
+          throw new Error("Scope is reserved by another workflow")
+        if (
+          this.usage(lease.projectId).estimatedTokens +
+            proposal.estimatedTokens +
+            active.reduce((total, other) => total + other.proposal!.estimatedTokens, 0) >
+          this.policy.estimatedTokenBudget
+        )
+          throw new Error("Insufficient estimated token budget for proposal")
+        item.admitted = true
+        this.move(item, proposal.risk === "high" ? "design" : "implementation")
+      }
+      this.journal.write("workflow", id, item, 0)
+      return item
+    })
+  }
+
+  /**
+   * Auditable invalid-result disposition: preserves raw rejected output as immutable
+   * evidence and settles the offending assignment as "invalid" so a bounded retry can
+   * proceed instead of permanently wedging the workflow.
+   */
+  rejectCompletedAssignment(
+    lease: T3Lease,
+    id: string,
+    assignmentId: string,
+    rejection: {
+      code: string
+      reason: string
+      rawSummary?: string | null
+      receipt?: {
+        taskId: string
+        runId: string | null
+        hasPendingChildRuns: boolean
+        wakeId?: string
+        rawReceipt?: Record<string, unknown>
+      }
+    }
+  ): T3Workflow {
+    nonempty(rejection.code, "Rejection code")
+    nonempty(rejection.reason, "Rejection reason")
+    return this.change(lease, id, (item) => {
+      const assignment = item.assignments.find((a) => a.id === assignmentId)
+      if (!assignment || item.assignments.at(-1)?.id !== assignmentId)
+        throw new Error("Only the active latest assignment may receive an invalid-result disposition")
+      if (assignment.status === "running") {
+        if (
+          !rejection.receipt ||
+          assignment.taskId !== rejection.receipt.taskId ||
+          rejection.receipt.hasPendingChildRuns
+        )
+          throw new Error("Terminal host receipt required to reject a running assignment")
+        if (
+          rejection.receipt.runId !== null &&
+          this.journal
+            .list<T3Workflow>(lease.projectId, "workflow")
+            .some((row) =>
+              row.value.assignments.some((a) => a.id !== assignmentId && a.runId === rejection.receipt!.runId)
+            )
+        )
+          throw new Error("Terminal run reused for another responsibility")
+        assignment.runId = rejection.receipt.runId
+      } else if (assignment.status !== "completed" || assignment.resultApplied) {
+        throw new Error("Assignment is not eligible for invalid-result disposition")
+      }
+      assignment.status = "invalid"
+      assignment.resultApplied = false
+      assignment.rejectionReason = `[${rejection.code}] ${rejection.reason}`
+      const rejectedRecord = {
+        assignmentId,
+        workflowId: id,
+        role: assignment.role,
+        code: rejection.code,
+        reason: rejection.reason,
+        rawSummary: rejection.rawSummary ?? null,
+        wakeId: rejection.receipt?.wakeId ?? null,
+        runId: assignment.runId,
+        rawReceipt: rejection.receipt?.rawReceipt ?? null
+      }
+      const existing = this.journal.read(lease.projectId, "completion-rejected", assignmentId)
+      if (!existing) this.journal.write("completion-rejected", assignmentId, rejectedRecord, 0)
+      this.journal.event("assignment.invalid", assignmentId, {
+        workflowId: id,
+        role: assignment.role,
+        code: rejection.code,
+        reason: rejection.reason
+      })
+      item.invalidAttempts = (item.invalidAttempts ?? 0) + 1
+      item.reason = `Invalid ${assignment.role} output (${rejection.code}): ${rejection.reason}`
+      const maxInvalidRetries = this.policy.maxInvalidRetries ?? 2
+      if (item.invalidAttempts > maxInvalidRetries) {
+        item.reason = `Exceeded invalid-result retry limit (${maxInvalidRetries}) in ${assignment.role}: ${rejection.reason}`
+        this.move(item, "rejected")
+      }
+    })
+  }
+
+  /**
+   * Close a prepared assignment whose dispatch effect was reconciled as absent,
+   * freeing the workflow for a clean new dispatch without rewriting past effects.
+   */
+  reconcileAbsentAssignment(lease: T3Lease, id: string, assignmentId: string, reason: string): T3Workflow {
+    nonempty(reason, "Reconciliation reason")
+    return this.change(lease, id, (item) => {
+      const assignment = item.assignments.find((a) => a.id === assignmentId)
+      if (!assignment || assignment.status !== "prepared")
+        throw new Error("Only a prepared assignment can be reconciled as absent")
+      const effect = this.journal.effect(`delegate:${assignmentId}`)
+      if (effect?.status !== "reconciled-absent")
+        throw new Error("Dispatch effect must be reconciled-absent before closing its prepared assignment")
+      assignment.status = "cancelled"
+      assignment.rejectionReason = reason
+      item.reason = `Dispatch reconciled absent: ${reason}`
+      this.journal.event("assignment.reconciled_absent", assignmentId, { workflowId: id, reason })
+    })
+  }
+
+  /** Record or update an observed Pull Request linked to an accepted ready candidate. */
+  recordPullRequest(lease: T3Lease, id: string, pr: T3PullRequest): T3Workflow {
+    nonempty(pr.url, "PR URL")
+    nonempty(pr.branch, "PR branch")
+    hex(pr.headSha, "PR head SHA", "40,64")
+    positive(pr.number, "PR number")
+    if (!["open", "merged", "closed"].includes(pr.state)) throw new Error("Invalid PR state")
+    return this.change(lease, id, (item) => {
+      if (item.phase !== "ready" && item.phase !== "done")
+        throw new Error("PR metadata can only be attached to an accepted ready workflow")
+      this.assertAccepted(item, pr.headSha)
+      item.pullRequest = structuredClone(pr)
+      this.journal.event("pr.recorded", id, pr)
+    })
+  }
+
   cancel(lease: T3Lease, id: string, reason: string): void {
     this.change(lease, id, (item) => {
       nonempty(reason, "Cancellation reason")
@@ -751,6 +1025,7 @@ export class T3WorkflowEngine {
   }
 
   private move(item: T3Workflow, phase: T3Phase): void {
+    if (item.phase !== phase) item.invalidAttempts = 0
     item.phase = phase
     item.board = board[phase]
   }

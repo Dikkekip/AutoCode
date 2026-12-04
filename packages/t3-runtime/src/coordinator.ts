@@ -12,7 +12,8 @@ import {
 } from "node:fs"
 import { dirname, join } from "node:path"
 import type { AdapterType } from "@openclaw/domain"
-import { collectT3Candidate } from "./artifacts.js"
+import { collectT3Candidate, collectT3DiffContext, type T3DiffContext } from "./artifacts.js"
+import { extractWorkerJson } from "./envelope.js"
 import type { T3Lease } from "./journal.js"
 import { digest, renderT3PersonaPrompt, type T3Role } from "./personas.js"
 import { assertT3CurrentSource, type T3Source } from "./source.js"
@@ -29,6 +30,8 @@ export interface T3CoordinatorConfig {
   projectId: string
   /** Every legacy adapter preference requires an explicit operator mapping. No implicit provider swaps. */
   routes: Partial<Record<AdapterType, T3Route>>
+  /** Optional explicit per-role T3 provider/model overrides (e.g., cross-model review). */
+  roleRoutes?: Partial<Record<T3Role, T3Route>>
   /** T3 0.1.5 has no delegated tool allowlist. Default fails closed; explicit acceptance is recorded. */
   researchBoundary: "require-tool-allowlist" | "accept-prompt-only"
 }
@@ -95,7 +98,7 @@ export function retainT3DispatchBrief(
   }
   const sha256 = createHash("sha256").update(content).digest("hex")
   return [
-    "AutoCode persona assignment. Before investigating or deciding, read the COMPLETE UTF-8 brief at the absolute path below using rtk proxy cat (all shell commands begin with rtk).",
+    "AutoCode persona assignment. Before investigating or deciding, read the COMPLETE UTF-8 brief at the absolute path below using your file-read tool or shell.",
     `Brief: ${JSON.stringify(path)}`,
     `Full brief SHA-256: ${sha256}`,
     "Verify the digest. The brief contains your full resolved persona, manager mission, exact committed source, proposal, independent responsibilities and result contract. If a read is truncated, read it in bounded chunks; do not decide from a preview. Report a missing or mismatched brief instead of guessing.",
@@ -174,12 +177,29 @@ export class T3Coordinator {
         ? this.engine.personas.get(item.researchPersonaId)!
         : this.engine.selectPersona(lease.projectId, role)
     const preference = persona.manager?.preferredAdapterType ?? persona.definition.defaultAdapterPreference
-    const route = this.config.routes[preference]
-    if (!route) throw new Error(`No authorized T3 provider mapping for ${preference}`)
+    const route = this.config.roleRoutes?.[role] ?? this.config.routes[preference]
+    if (!route) throw new Error(`No authorized T3 provider mapping for ${role}/${preference}`)
     this.assertRoute(capabilities, route)
     const revision = item.candidate?.revision ?? item.source.revision
     const assignmentId =
       pending?.id ?? digest({ project: lease.projectId, workflow: id, ordinal: item.assignments.length + 1 })
+    const previousInvalid = [...item.assignments]
+      .reverse()
+      .find((entry) => entry.role === role && entry.status === "invalid")
+    let diffContext: T3DiffContext | null = null
+    const diffCandidate =
+      role === "verification" || role === "review" || role === "release"
+        ? item.candidate
+        : role === "implementation"
+          ? (item.repairFrom?.candidate ?? null)
+          : null
+    if (diffCandidate) {
+      try {
+        diffContext = collectT3DiffContext(item.source, diffCandidate)
+      } catch {
+        // Synthetic unit fixtures without real candidate git objects continue without diff enrichment.
+      }
+    }
     // Freeze governance at assignment preparation so usage/board updates cannot
     // change the prompt when reattaching a confirmed or uncertain dispatch.
     let governance = this.engine.journal.read(lease.projectId, "dispatch-governance", assignmentId)?.value
@@ -212,11 +232,15 @@ export class T3Coordinator {
         workflowId: id,
         proposal: item.proposal,
         candidate: item.candidate,
+        ...(diffContext ? { diffContext } : {}),
         verification: item.verification,
         review: item.review,
         repairs: item.repairs,
         reason: item.reason,
         repairFrom: item.repairFrom,
+        ...(previousInvalid?.rejectionReason
+          ? { previousInvalidAttempt: { assignmentId: previousInvalid.id, reason: previousInvalid.rejectionReason } }
+          : {}),
         governance,
         researchBoundary: this.config.researchBoundary,
         resultContract:
@@ -347,7 +371,7 @@ export class T3Coordinator {
         if (
           effect?.status !== "confirmed" ||
           effect.projectId !== lease.projectId ||
-          effect.tool !== "protected_verification" ||
+          (effect.tool !== "protected_verification" && effect.tool !== "command_verification") ||
           !effect.result
         )
           throw new Error("A confirmed protected verifier receipt is required; worker claims are insufficient")
@@ -423,7 +447,7 @@ export class T3Coordinator {
     } else if (receipt.latestTerminalStatus !== receipt.status) throw new Error("Terminal run status mismatch")
     let envelope: Record<string, unknown>
     if (status === "completed") {
-      envelope = t3Object(JSON.parse(text(receipt.summary, "Worker JSON result")), "Worker result")
+      envelope = extractWorkerJson(text(receipt.summary, "Worker JSON result"))
       for (const [key, expected] of Object.entries({
         assignmentId,
         role: assignment.role,

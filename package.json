@@ -13,6 +13,7 @@
     "check": "pnpm lint && pnpm typecheck && pnpm test",
     "ci": "pnpm check && pnpm test:node && pnpm build && pnpm runtime:smoke",
     "dispatcher": "node apps/dispatcher-cli/dist/index.js",
+    "t3": "node scripts/autocode-t3.mjs",
     "format": "node scripts/run-biome.mjs format --write",
     "format:check": "node scripts/run-biome.mjs format",
     "install:framework": "bash scripts/install-dispatcher.sh",
