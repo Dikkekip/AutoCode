@@ -17,7 +17,7 @@ import type { AdapterType } from "@openclaw/domain"
 import { collectT3Candidate, collectT3DiffContext, type T3DiffContext } from "./artifacts.js"
 import { T3CapabilityRegistry } from "./capabilities.js"
 import { reviewedT3DispatchPolicy } from "./decisions.js"
-import { extractWorkerJson } from "./envelope.js"
+import { validateWorkerEnvelope } from "./envelope.js"
 import type { T3Lease } from "./journal.js"
 import { digest, renderT3PersonaPrompt, type T3Role } from "./personas.js"
 import type { T3PromotionPolicy } from "./promotion.js"
@@ -26,7 +26,14 @@ import { publicationReservations } from "./publication.js"
 import { snapshotT3SkillInTransaction, T3SkillRegistry } from "./skills.js"
 import { assertT3CurrentSource, type T3Source } from "./source.js"
 import { type T3Capabilities, type T3Host, t3Object } from "./transport.js"
-import type { T3Proposal, T3Review, T3Verification, T3Workflow, T3WorkflowEngine } from "./workflow.js"
+import type {
+  T3CompletionRejection,
+  T3Proposal,
+  T3Review,
+  T3Verification,
+  T3Workflow,
+  T3WorkflowEngine
+} from "./workflow.js"
 
 export interface T3Route {
   providerInstanceId: string
@@ -581,8 +588,21 @@ export class T3Coordinator {
     return this.engine.get(lease.projectId, id).value
   }
 
-  /** Invoke once in response to T3's completion wake. Repeated wake IDs are idempotent.
-   * Returns untrusted worker JSON; host receipt and binding are checked before import into policy. */
+  private retainedCompletion(projectId: string, assignmentId: string): Record<string, unknown> | undefined {
+    const rejected = this.engine.journal.read<T3CompletionRejection>(projectId, "completion-rejected", assignmentId)
+    if (rejected)
+      return {
+        assignmentId,
+        status: "invalid",
+        observedStatus: "completed",
+        code: rejected.value.code,
+        reason: rejected.value.reason
+      }
+    return this.engine.journal.read<Record<string, unknown>>(projectId, "completion", assignmentId)?.value
+  }
+
+  /** Import a T3 completion wake after checking host identity and worker binding.
+   * Duplicate delivery returns the retained envelope or invalid disposition. */
   async onCompletionWake(
     lease: T3Lease,
     id: string,
@@ -594,9 +614,9 @@ export class T3Coordinator {
     const item = this.engine.get(lease.projectId, id).value
     const assignment = item.assignments.find((a) => a.id === assignmentId)
     if (!assignment) throw new Error("Completion does not belong to this workflow")
-    const prior = this.engine.journal.read<Record<string, unknown>>(lease.projectId, "completion", assignmentId)
-    if (prior) return prior.value
-    if (!assignment?.taskId || assignment.status !== "running")
+    const prior = this.retainedCompletion(lease.projectId, assignmentId)
+    if (prior) return prior
+    if (!assignment.taskId || assignment.status !== "running")
       throw new Error("No running assignment for this completion")
     const receipt = await this.host.invoke("task_status", { taskId: assignment.taskId })
     const dispatchReceipt = this.engine.journal.effect(`delegate:${assignmentId}`)?.result
@@ -624,19 +644,31 @@ export class T3Coordinator {
       )
         throw new Error("No observed terminal run or queued cancellation identity")
     } else if (receipt.latestTerminalStatus !== receipt.status) throw new Error("Terminal run status mismatch")
+    // A concurrent wake may have settled the assignment while the host call was in flight.
+    this.engine.journal.assertOwner(lease)
+    const observed = this.retainedCompletion(lease.projectId, assignmentId)
+    if (observed) return observed
     let envelope: Record<string, unknown>
     if (status === "completed") {
-      envelope = extractWorkerJson(text(receipt.summary, "Worker JSON result"))
-      for (const [key, expected] of Object.entries({
+      const validated = validateWorkerEnvelope(receipt.summary, {
         assignmentId,
         role: assignment.role,
         revision: assignment.revision,
         personaDigest: assignment.personaDigest,
         promptDigest: assignment.promptDigest,
         sourceManifestDigest: item.source.digest
-      }))
-        if (envelope[key] !== expected) throw new Error(`Worker result binding mismatch: ${key}`)
-      t3Object(envelope.result, "Worker result.result")
+      })
+      if (!validated.ok) {
+        this.engine.rejectCompletedAssignment(lease, id, assignmentId, {
+          code: validated.code,
+          reason: validated.reason,
+          mismatchField: validated.mismatchField,
+          rawSummary: validated.rawText,
+          receipt: { taskId: assignment.taskId, runId, hasPendingChildRuns: false, wakeId, rawReceipt: receipt }
+        })
+        return this.retainedCompletion(lease.projectId, assignmentId)!
+      }
+      envelope = validated.envelope
     } else envelope = { assignmentId, status, observedStatus: receipt.status, reason: receipt.summary ?? null }
     // Result custody and task settlement commit atomically, including across coordinator restart.
     this.engine.settleTask(

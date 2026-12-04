@@ -15,6 +15,7 @@ import { assertT3CurrentSource, type T3Source } from "./source.js"
 import { type T3Capabilities, t3Object } from "./transport.js"
 import type {
   T3Board,
+  T3CompletionRejection,
   T3Phase,
   T3Proposal,
   T3Review,
@@ -487,6 +488,28 @@ export class T3TurnDriver {
     return { effectId, status: "reconciled-absent" }
   }
 
+  private invalidCompletion(projectId: string, item: T3Workflow, assignmentId: string): T3TurnCompletionResult {
+    const rejected = this.engine.journal.read<T3CompletionRejection>(projectId, "completion-rejected", assignmentId)
+    if (!rejected) throw new Error("Retained invalid-result disposition required")
+    const { code, reason, retriesRemaining } = rejected.value
+    const maxInvalid = this.engine.policy.maxInvalidRetries ?? 2
+    return {
+      outcome: "invalid_result",
+      workflowId: item.id,
+      assignmentId,
+      phase: item.phase,
+      board: item.board,
+      candidateRevision: item.candidate?.revision ?? null,
+      rejection: {
+        code,
+        reason,
+        retriesRemaining:
+          retriesRemaining ?? (item.phase === "rejected" ? 0 : Math.max(0, maxInvalid - (item.invalidAttempts ?? 0)))
+      },
+      nextActions: this.buildNextActions(this.boardReport(projectId), [])
+    }
+  }
+
   /**
    * Process a real T3 `task_status` completion receipt in a single turn:
    * - Validates host terminal identity
@@ -513,6 +536,7 @@ export class T3TurnDriver {
     const item = this.engine.get(lease.projectId, input.workflowId).value
     const assignment = item.assignments.find((entry) => entry.id === input.assignmentId)
     if (!assignment) throw new Error("Completion does not belong to this workflow")
+    if (assignment.status === "invalid") return this.invalidCompletion(lease.projectId, item, assignment.id)
     if (assignment.resultApplied) {
       return {
         outcome: "already_applied",
@@ -595,6 +619,7 @@ export class T3TurnDriver {
         const updated = this.engine.rejectCompletedAssignment(lease, input.workflowId, input.assignmentId, {
           code: validated.code,
           reason: validated.reason,
+          mismatchField: validated.mismatchField,
           rawSummary: validated.rawText,
           receipt: {
             taskId: assignment.taskId,
@@ -604,21 +629,7 @@ export class T3TurnDriver {
             rawReceipt: receipt
           }
         })
-        const maxInvalid = this.engine.policy.maxInvalidRetries ?? 2
-        return {
-          outcome: "invalid_result",
-          workflowId: updated.id,
-          assignmentId: input.assignmentId,
-          phase: updated.phase,
-          board: updated.board,
-          candidateRevision: updated.candidate?.revision ?? null,
-          rejection: {
-            code: validated.code,
-            reason: validated.reason,
-            retriesRemaining: Math.max(0, maxInvalid - (updated.invalidAttempts ?? 0))
-          },
-          nextActions: this.buildNextActions(this.boardReport(lease.projectId), [])
-        }
+        return this.invalidCompletion(lease.projectId, updated, input.assignmentId)
       }
 
       this.engine.settleTask(
@@ -643,6 +654,8 @@ export class T3TurnDriver {
       if (!settledWorkflow.candidate || !input.verifier || !input.privateVerifierRoot)
         throw new Error("Host verifier policy and privateVerifierRoot are required for verification completion")
       if ("mode" in input.verifier && input.verifier.mode === "command") {
+        if (this.engine.candidatePolicy)
+          throw new Error("Exported-command verification cannot satisfy protected candidate policy")
         const result = await verifyT3CandidateCommands({
           journal: this.engine.journal,
           lease,
@@ -770,21 +783,7 @@ export class T3TurnDriver {
         reason: message,
         rawSummary: JSON.stringify(envelope)
       })
-      const maxInvalid = this.engine.policy.maxInvalidRetries ?? 2
-      return {
-        outcome: "invalid_result",
-        workflowId: updated.id,
-        assignmentId: input.assignmentId,
-        phase: updated.phase,
-        board: updated.board,
-        candidateRevision: updated.candidate?.revision ?? null,
-        rejection: {
-          code: "domain_validation_failed",
-          reason: message,
-          retriesRemaining: Math.max(0, maxInvalid - (updated.invalidAttempts ?? 0))
-        },
-        nextActions: this.buildNextActions(this.boardReport(lease.projectId), [])
-      }
+      return this.invalidCompletion(lease.projectId, updated, input.assignmentId)
     }
 
     const updated = this.engine.get(lease.projectId, input.workflowId).value

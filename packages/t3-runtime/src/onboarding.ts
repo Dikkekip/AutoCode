@@ -1,14 +1,13 @@
 import { execFileSync } from "node:child_process"
-import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs"
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs"
 import { dirname, isAbsolute, join, relative } from "node:path"
+import { builtInPersonas, validatePersonaSet } from "@openclaw/domain"
 import { loadProjectProfile, validateProjectProfile } from "@openclaw/project-profiles"
 import type { T3CommandVerifierStep } from "./artifacts.js"
 import type { T3Route } from "./coordinator.js"
-import { T3Journal } from "./journal.js"
 import { resolveT3Personas, type T3Role } from "./personas.js"
-import { captureT3Source } from "./source.js"
 import type { T3AnyVerifierPolicy } from "./turn-driver.js"
-import { type T3Policy, T3WorkflowEngine } from "./workflow.js"
+import type { T3Policy } from "./workflow.js"
 
 export interface T3DetectedStack {
   kind: "node-pnpm" | "node-npm" | "node-yarn" | "python" | "rust" | "go" | "generic"
@@ -298,7 +297,7 @@ export interface T3DoctorReport {
   checks: T3DoctorCheck[]
 }
 
-export function doctorT3Project(configPath: string): T3DoctorReport {
+export function runT3Doctor(configPath: string): T3DoctorReport {
   const checks: T3DoctorCheck[] = []
   const fail = (name: string, detail: string, fix?: string) =>
     checks.push({ name, status: "fail", detail, ...(fix ? { fix } : {}) })
@@ -314,6 +313,7 @@ export function doctorT3Project(configPath: string): T3DoctorReport {
   let config: Record<string, unknown>
   try {
     config = JSON.parse(readFileSync(configPath, "utf8")) as Record<string, unknown>
+    if (!config || typeof config !== "object" || Array.isArray(config)) throw new Error("Expected a config object")
     pass("config.json", "Parsed coordinator config JSON")
   } catch (error) {
     fail("config.json", error instanceof Error ? error.message : "Invalid JSON")
@@ -321,65 +321,86 @@ export function doctorT3Project(configPath: string): T3DoctorReport {
   }
 
   const repository = typeof config.repository === "string" ? config.repository : ""
-  if (!isAbsolute(repository) || !existsSync(repository)) {
-    fail("repository", `Invalid repository path: ${repository}`)
-  } else {
-    try {
-      const source = captureT3Source(realpathSync(repository))
-      const dirty = execFileSync("git", ["--no-optional-locks", "-C", repository, "status", "--porcelain"], {
-        encoding: "utf8"
-      }).trim()
-      if (dirty) {
-        warn(
-          "repository.clean",
-          `Repository at ${source.revision.slice(0, 12)} has uncommitted changes`,
-          "Commit or stash changes before dispatching new research/implementation."
-        )
-      } else {
-        pass("repository.clean", `Clean git checkout at ${source.revision.slice(0, 12)} (${source.files.length} files)`)
-      }
-    } catch (error) {
-      fail("repository.git", error instanceof Error ? error.message : "Not a valid git checkout")
-    }
+  let repositoryRoot: string | undefined
+  try {
+    if (!isAbsolute(repository)) throw new Error("Absolute repository path required")
+    repositoryRoot = realpathSync(repository)
+    // Inspect committed metadata only. Worktree status can run configured filters
+    // or filesystem monitors, and a partial clone must never fetch on demand.
+    const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")))
+    const git = (...args: string[]) =>
+      execFileSync("git", ["--no-optional-locks", "-c", "protocol.allow=never", "-C", repositoryRoot!, ...args], {
+        encoding: "utf8",
+        env: {
+          ...env,
+          GIT_ALLOW_PROTOCOL: "",
+          GIT_NO_LAZY_FETCH: "1",
+          GIT_NO_REPLACE_OBJECTS: "1",
+          GIT_TERMINAL_PROMPT: "0"
+        },
+        stdio: ["ignore", "pipe", "pipe"],
+        timeout: 10_000
+      }).trimEnd()
+    if (realpathSync(git("rev-parse", "--show-toplevel")) !== repositoryRoot)
+      throw new Error("Repository path must be the checkout root")
+    const revision = git("rev-parse", "--verify", "HEAD^{commit}")
+    git("cat-file", "-e", `${revision}^{tree}`)
+    pass("repository.git", `Committed Git source at ${revision.slice(0, 12)}`)
+  } catch (error) {
+    fail("repository.git", error instanceof Error ? error.message : "Invalid Git checkout")
   }
 
   const journalPath = typeof config.journalPath === "string" ? config.journalPath : ""
   const privateVerifierRoot = typeof config.privateVerifierRoot === "string" ? config.privateVerifierRoot : ""
   for (const [label, dir] of [
-    ["state.dir", journalPath ? dirname(journalPath) : ""],
+    ["state.dir", isAbsolute(journalPath) ? dirname(journalPath) : ""],
     ["verifier.dir", privateVerifierRoot]
   ] as const) {
-    if (!dir || !isAbsolute(dir) || !existsSync(dir)) {
-      fail(label, `Missing private directory: ${dir}`, "Create directory with mode 0700 outside the repository.")
-      continue
-    }
-    const meta = statSync(dir)
-    const canonical = realpathSync(dir)
-    const fromRepo = repository && existsSync(repository) ? relative(realpathSync(repository), canonical) : "../outside"
-    if (canonical !== dir || meta.uid !== process.getuid?.() || (meta.mode & 0o077) !== 0) {
-      fail(label, `Directory ${dir} must be canonical, user-owned and mode 0700`, `chmod 700 ${JSON.stringify(dir)}`)
-    } else if (!fromRepo.startsWith("../") && !isAbsolute(fromRepo)) {
-      fail(label, `Directory ${dir} must be outside the source checkout`)
-    } else {
-      pass(label, `Private 0700 directory outside repo (${dir})`)
+    try {
+      if (!isAbsolute(dir) || !existsSync(dir)) throw new Error(`Missing absolute private directory: ${dir}`)
+      const meta = statSync(dir)
+      const canonical = realpathSync(dir)
+      if (!meta.isDirectory() || canonical !== dir || meta.uid !== process.getuid?.() || (meta.mode & 0o077) !== 0)
+        throw new Error(`Directory ${dir} must be canonical, user-owned and private (0700)`)
+      if (repositoryRoot) {
+        const fromRepo = relative(repositoryRoot, canonical)
+        if (!fromRepo.startsWith("../") && !isAbsolute(fromRepo))
+          throw new Error(`Directory ${dir} must be outside the source checkout`)
+      }
+      pass(label, `Private directory (${dir})`)
+    } catch (error) {
+      fail(label, error instanceof Error ? error.message : "Invalid private directory")
     }
   }
 
   const skillFile = typeof config.skillFile === "string" ? config.skillFile : ""
-  if (!skillFile || !isAbsolute(skillFile) || !existsSync(skillFile)) {
-    fail("skillFile", `Missing skill file: ${skillFile}`)
-  } else {
-    pass("skillFile", `Readable role contract (${statSync(skillFile).size} bytes)`)
+  try {
+    if (!isAbsolute(skillFile) || !statSync(skillFile).isFile())
+      throw new Error("Expected an absolute role contract file")
+    pass("skillFile", `Readable role contract (${readFileSync(skillFile).length} bytes)`)
+  } catch (error) {
+    fail("skillFile", error instanceof Error ? error.message : "Invalid role contract file")
   }
 
-  let personas: ReturnType<typeof resolveT3Personas> | null = null
+  const builtIns = validatePersonaSet(builtInPersonas)
+  if (builtIns.valid && builtInPersonas.length === 15) pass("personas.builtin", "Validated all 15 built-in personas")
+  else
+    fail(
+      "personas.builtin",
+      `Expected 15 valid built-in personas, found ${builtInPersonas.length}. ${builtIns.errors.join("; ")}`
+    )
+
   try {
     const profile =
-      typeof config.profilePath === "string"
-        ? validateProjectProfile(JSON.parse(readFileSync(config.profilePath, "utf8")))
+      config.profilePath !== undefined
+        ? validateProjectProfile(JSON.parse(readFileSync(absoluteProfilePath(config.profilePath), "utf8")))
         : loadProjectProfile(String(config.profileId ?? ""))
-    personas = resolveT3Personas(profile)
-    pass("profile", `Validated profile (${personas.length} personas resolved)`)
+    const personas = resolveT3Personas(profile)
+    const registry = validatePersonaSet(personas.map(({ definition }) => definition))
+    if (!registry.valid) throw new Error(registry.errors.join("; "))
+    const builtInIds = new Set(builtInPersonas.map(({ id }) => id))
+    const customCount = personas.filter(({ definition }) => !builtInIds.has(definition.id)).length
+    pass("profile", `Validated profile with ${personas.length} resolved personas (${customCount} custom)`)
   } catch (error) {
     fail("profile", error instanceof Error ? error.message : "Invalid profile")
   }
@@ -387,53 +408,38 @@ export function doctorT3Project(configPath: string): T3DoctorReport {
   const policy = config.policy as T3Policy | undefined
   if (!policy) {
     fail("policy", "Missing policy block")
+  } else if (!Number.isSafeInteger(policy.deadline) || policy.deadline < 1 || policy.deadline > 8.64e15) {
+    fail("policy.deadline", "Expected a valid epoch-millisecond deadline")
+  } else if (policy.deadline <= Date.now()) {
+    warn("policy.deadline", "Configured deadline is in the past", "Update policy.deadline to a future epoch ms.")
   } else {
-    if (typeof policy.deadline === "number" && policy.deadline <= Date.now()) {
-      warn("policy.deadline", "Configured deadline is in the past", "Update policy.deadline to a future epoch ms.")
-    } else {
-      pass("policy.deadline", `Deadline active until ${new Date(policy.deadline).toISOString()}`)
-    }
+    pass("policy.deadline", `Deadline active until ${new Date(policy.deadline).toISOString()}`)
   }
 
-  const verifier = config.verifier as Record<string, unknown> | undefined
-  if (!verifier) {
-    fail("verifier", "Missing verifier configuration")
-  } else if (verifier.mode === "command") {
-    const cmds = Array.isArray(verifier.commands) ? verifier.commands : []
-    if (!cmds.length) fail("verifier", "Command verifier has no commands")
-    else
-      pass(
-        "verifier",
-        `Command verifier configured (${cmds.length} step(s), mode=${String(verifier.workspaceMode ?? "exported-blobs")})`
-      )
-  } else if (typeof verifier.image === "string" && /^sha256:[a-f0-9]{64}$/.test(verifier.image)) {
-    pass("verifier", `Protected Docker verifier configured (${verifier.image.slice(0, 19)}...)`)
-  } else {
-    fail("verifier", "Verifier must configure either mode:'command' or an immutable sha256 Docker image")
+  try {
+    pass(
+      "verifier",
+      describeVerifier(config.verifier as T3AnyVerifierPolicy | undefined, config.candidatePolicy != null)
+    )
+  } catch (error) {
+    fail("verifier", error instanceof Error ? error.message : "Invalid verifier")
   }
 
-  if (journalPath && isAbsolute(journalPath) && existsSync(dirname(journalPath)) && personas && policy) {
+  if (isAbsolute(journalPath)) {
     try {
-      const journal = new T3Journal(journalPath)
-      try {
-        const engine = new T3WorkflowEngine(journal, policy, personas)
-        const projectKey = String(config.projectKey ?? "")
-        const control = engine.control(projectKey)
-        const uncertain = journal.effects(projectKey).filter((e) => e.status === "uncertain")
-        const workflows = journal.list(projectKey, "workflow")
-        if (uncertain.length) {
-          warn(
-            "journal",
-            `Journal healthy (${workflows.length} workflows, mode=${control.mode}) but ${uncertain.length} uncertain effect(s) need reconciliation`
-          )
-        } else {
-          pass("journal", `Journal healthy (${workflows.length} workflows, mode=${control.mode}, 0 uncertain effects)`)
-        }
-      } finally {
-        journal.close()
-      }
+      const metadata = lstatSync(journalPath)
+      if (
+        !metadata.isFile() ||
+        metadata.uid !== process.getuid?.() ||
+        (metadata.mode & 0o077) !== 0 ||
+        metadata.nlink !== 1
+      )
+        throw new Error("Journal must be a private, user-owned regular file with one link")
+      pass("journal", "Journal file is present. Use snapshot to inspect journal contents.")
     } catch (error) {
-      fail("journal", error instanceof Error ? error.message : "Failed to admit journal")
+      if ((error as NodeJS.ErrnoException).code === "ENOENT")
+        pass("journal", "Journal is absent. A workflow command initializes it.")
+      else fail("journal", error instanceof Error ? error.message : "Invalid journal path")
     }
   }
 
@@ -442,4 +448,56 @@ export function doctorT3Project(configPath: string): T3DoctorReport {
     configPath,
     checks
   }
+}
+
+// Preserve the existing onboarding API used by the turn driver and CLI.
+export const doctorT3Project = runT3Doctor
+
+function absoluteProfilePath(path: unknown): string {
+  if (typeof path !== "string" || !isAbsolute(path)) throw new Error("Absolute profilePath required")
+  return path
+}
+
+function describeVerifier(verifier: T3AnyVerifierPolicy | undefined, requiresProtected: boolean): string {
+  if (!verifier || typeof verifier !== "object") throw new Error("Missing verifier configuration")
+  for (const [key, maximum] of [
+    ["timeoutMs", 600_000],
+    ["maxSourceBytes", 1024 * 1024 * 1024],
+    ["maxFileBytes", 64 * 1024 * 1024]
+  ] as const) {
+    const value = verifier[key]
+    if (!Number.isSafeInteger(value) || value < 1 || value > maximum) throw new Error(`Invalid verifier ${key}`)
+  }
+
+  if ("mode" in verifier && verifier.mode === "command") {
+    if (requiresProtected) throw new Error("exported-command verifier is incompatible with protected candidatePolicy")
+    const workspaceMode = verifier.workspaceMode ?? "exported-blobs"
+    if (!["exported-blobs", "clean-worktree"].includes(workspaceMode))
+      throw new Error("Invalid exported-command workspace mode")
+    if (!Array.isArray(verifier.commands) || !verifier.commands.length)
+      throw new Error("exported-command verifier requires at least one command step")
+    for (const step of verifier.commands) {
+      if (
+        typeof step?.name !== "string" ||
+        !step.name.trim() ||
+        !Array.isArray(step.argv) ||
+        !step.argv.length ||
+        step.argv.some((arg) => typeof arg !== "string" || !arg || arg.includes("\0"))
+      )
+        throw new Error("Invalid exported-command verifier step")
+    }
+    return `exported-command host verifier configuration valid (${verifier.commands.length} steps, ${workspaceMode})`
+  }
+
+  if (
+    !("image" in verifier) ||
+    typeof verifier.image !== "string" ||
+    !/^sha256:[a-f0-9]{64}$/.test(verifier.image) ||
+    !Array.isArray(verifier.argv) ||
+    !/^\/opt\/autocode\/verifier\/[a-zA-Z0-9._-]+$/.test(verifier.argv[0] ?? "") ||
+    verifier.argv.some((arg) => typeof arg !== "string" || arg.includes("\0"))
+  )
+    throw new Error("protected Docker verifier requires an immutable sha256 image and baked-in verifier executable")
+  if (!requiresProtected) throw new Error("protected Docker verifier requires a configured candidatePolicy")
+  return "protected Docker verifier configuration valid (immutable image and baked-in executable)"
 }

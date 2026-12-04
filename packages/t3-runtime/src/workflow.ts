@@ -63,6 +63,12 @@ export interface T3Assignment {
   resultApplied: boolean
   rejectionReason?: string
 }
+export interface T3CompletionRejection {
+  code: string
+  reason: string
+  /** Older journal records omit the retry count. */
+  retriesRemaining?: number
+}
 export interface T3Candidate {
   committed?: T3CommittedCandidate
   revision: string
@@ -647,9 +653,7 @@ export class T3WorkflowEngine {
       )
         throw new Error("Terminal run reused for another responsibility")
       if (!["completed", "failed", "cancelled"].includes(receipt.status)) throw new Error("Invalid terminal task state")
-      // The host completion schema has no trusted billing fields; unknown remains reserved.
-      if (this.budget) this.budget.settleInTransaction(lease.projectId, assignmentId, null)
-      this.journal.event("t3.workflow.usage-unknown", id, { assignmentId })
+      this.settleUnknownUsage(lease.projectId, id, assignmentId)
       assignment.runId = receipt.runId
       assignment.status = receipt.status
       if (observation) {
@@ -663,6 +667,12 @@ export class T3WorkflowEngine {
       }
       if (receipt.status !== "completed") item.reason = `Task ${receipt.status}; explicit recovery required`
     })
+  }
+
+  private settleUnknownUsage(projectId: string, workflowId: string, assignmentId: string): void {
+    // The host completion schema has no trusted billing fields; unknown remains reserved.
+    if (this.budget) this.budget.settleInTransaction(projectId, assignmentId, null)
+    this.journal.event("t3.workflow.usage-unknown", workflowId, { assignmentId })
   }
 
   completeResearch(
@@ -1247,6 +1257,7 @@ export class T3WorkflowEngine {
     rejection: {
       code: string
       reason: string
+      mismatchField?: string | undefined
       rawSummary?: string | null
       receipt?: {
         taskId: string
@@ -1267,11 +1278,12 @@ export class T3WorkflowEngine {
         if (
           !rejection.receipt ||
           assignment.taskId !== rejection.receipt.taskId ||
-          rejection.receipt.hasPendingChildRuns
+          rejection.receipt.hasPendingChildRuns !== false ||
+          rejection.receipt.runId === null
         )
           throw new Error("Terminal host receipt required to reject a running assignment")
+        nonempty(rejection.receipt.runId, "Observed terminal run")
         if (
-          rejection.receipt.runId !== null &&
           this.journal
             .list<T3Workflow>(lease.projectId, "workflow")
             .some((row) =>
@@ -1280,18 +1292,23 @@ export class T3WorkflowEngine {
         )
           throw new Error("Terminal run reused for another responsibility")
         assignment.runId = rejection.receipt.runId
+        this.settleUnknownUsage(lease.projectId, id, assignmentId)
       } else if (assignment.status !== "completed" || assignment.resultApplied) {
         throw new Error("Assignment is not eligible for invalid-result disposition")
       }
       assignment.status = "invalid"
       assignment.resultApplied = false
       assignment.rejectionReason = `[${rejection.code}] ${rejection.reason}`
+      item.invalidAttempts = (item.invalidAttempts ?? 0) + 1
+      const maxInvalidRetries = this.policy.maxInvalidRetries ?? 2
       const rejectedRecord = {
         assignmentId,
         workflowId: id,
         role: assignment.role,
         code: rejection.code,
         reason: rejection.reason,
+        ...(rejection.mismatchField ? { mismatchField: rejection.mismatchField } : {}),
+        retriesRemaining: Math.max(0, maxInvalidRetries - item.invalidAttempts),
         rawSummary: rejection.rawSummary ?? null,
         wakeId: rejection.receipt?.wakeId ?? null,
         runId: assignment.runId,
@@ -1305,9 +1322,7 @@ export class T3WorkflowEngine {
         code: rejection.code,
         reason: rejection.reason
       })
-      item.invalidAttempts = (item.invalidAttempts ?? 0) + 1
       item.reason = `Invalid ${assignment.role} output (${rejection.code}): ${rejection.reason}`
-      const maxInvalidRetries = this.policy.maxInvalidRetries ?? 2
       if (item.invalidAttempts > maxInvalidRetries) {
         item.reason = `Exceeded invalid-result retry limit (${maxInvalidRetries}) in ${assignment.role}: ${rejection.reason}`
         this.move(item, "rejected")

@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process"
 import { createHash } from "node:crypto"
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import {
   captureT3Source,
@@ -80,7 +80,9 @@ function createDriverFixture(repo: string) {
   const config = JSON.parse(readFileSync(init.configPath, "utf8"))
   const profile = JSON.parse(readFileSync(init.profilePath, "utf8"))
   const journal = new T3Journal(init.journalPath)
-  cleanups.push(() => journal.close())
+  cleanups.push(() => {
+    if (journal.db.isOpen) journal.close()
+  })
   const engine = new T3WorkflowEngine(journal, config.policy, resolveT3Personas(profile))
   const driver = new T3TurnDriver(engine, config.coordinator)
   const lease = journal.acquire("sample-app", 300_000)!
@@ -130,7 +132,7 @@ describe("envelope extraction and validation", () => {
 describe("T3TurnDriver end-to-end autonomous coding framework", () => {
   it("handles malformed/mismatched worker output via invalid-result disposition and bounded retry", async () => {
     const repo = createSampleRepo()
-    const { driver, engine, lease, skill } = createDriverFixture(repo)
+    const { config, driver, engine, init, journal, lease, skill } = createDriverFixture(repo)
     const source = captureT3Source(repo)
 
     const plan1 = driver.planTurn(lease, { source, skill, maxParallel: 1 })
@@ -146,8 +148,12 @@ describe("T3TurnDriver end-to-end autonomous coding framework", () => {
       options: []
     })
 
-    // Worker returns wrong promptDigest (exact Cycle 2 failure mode!)
-    const badCompletion = await driver.completeTurn(lease, {
+    journal.transaction(lease, () => {
+      const row = engine.get(lease.projectId, first.workflowId)
+      row.value.assignments[0]!.promptDigest = "62fa9ba18bd51d0ae1e9c6b2dfa5d008a6caae85b6f75351c4397c8be73f045a"
+      journal.write("workflow", first.workflowId, row.value, row.version)
+    })
+    const input = {
       workflowId: first.workflowId,
       assignmentId: first.assignmentId,
       wakeId: "wake-bad-1",
@@ -163,20 +169,58 @@ describe("T3TurnDriver end-to-end autonomous coding framework", () => {
         latestTerminalStatus: "completed",
         summary: JSON.stringify({
           ...binding1,
-          promptDigest: "0".repeat(64),
+          promptDigest: "62fa9ba18bd51d0ae1e9c6b2dfa5d008a6c7de5878088",
           result: { noOp: "nothing", inspectedPaths: ["math.mjs"] }
         })
       }
-    })
+    }
+    for (const [override, error] of [
+      [{ taskId: "other-task" }, "mismatched host identity"],
+      [{ providerInstanceId: "other-provider" }, "mismatched host identity"],
+      [{ model: "other-model" }, "mismatched host identity"],
+      [{ status: "running" }, "not terminal"],
+      [{ hasPendingChildRuns: true }, "pending work"],
+      [{ hasPendingQuestion: true }, "a question"]
+    ] as const) {
+      await expect(
+        driver.completeTurn(lease, { ...input, taskReceipt: { ...input.taskReceipt, ...override } })
+      ).rejects.toThrow(error)
+      expect(engine.get(lease.projectId, first.workflowId).value.assignments[0]?.status).toBe("running")
+      expect(journal.read(lease.projectId, "completion-rejected", first.assignmentId)).toBeNull()
+      expect(journal.read(lease.projectId, "completion", first.assignmentId)).toBeNull()
+    }
+    const badCompletion = await driver.completeTurn(lease, input)
     expect(badCompletion.outcome).toBe("invalid_result")
     expect(badCompletion.rejection?.code).toBe("binding_mismatch")
     expect(badCompletion.rejection?.retriesRemaining).toBe(1)
+    expect(await driver.completeTurn(lease, { ...input, wakeId: "wake-duplicate" })).toEqual(badCompletion)
+
+    journal.release(lease)
+    journal.close()
+    const reopened = new T3Journal(init.journalPath)
+    cleanups.push(() => reopened.close())
+    const restartedEngine = new T3WorkflowEngine(reopened, config.policy, [...engine.personas.values()])
+    const restarted = new T3TurnDriver(restartedEngine, config.coordinator)
+    const restartedLease = reopened.acquire(lease.projectId)!
+    expect(await restarted.completeTurn(restartedLease, { ...input, wakeId: "wake-restarted" })).toEqual(badCompletion)
+    expect(reopened.read(lease.projectId, "completion-rejected", first.assignmentId)?.value).toMatchObject({
+      code: "binding_mismatch",
+      mismatchField: "promptDigest",
+      rawReceipt: input.taskReceipt,
+      rawSummary: input.taskReceipt.summary,
+      wakeId: input.wakeId,
+      runId: "run-bad-1"
+    })
+    for (const kind of ["assignment.invalid", "t3.workflow.usage-unknown"])
+      expect(
+        reopened.db.prepare("SELECT kind FROM events WHERE project=? AND kind=?").all(lease.projectId, kind)
+      ).toHaveLength(1)
 
     // Workflow is NOT wedged: next planTurn dispatches a fresh retry with previousInvalidAttempt in brief!
-    const explanation = driver.explainWorkflow("sample-app", first.workflowId)
+    const explanation = restarted.explainWorkflow("sample-app", first.workflowId)
     expect((explanation.rejectedAttempts as unknown[]).length).toBe(1)
 
-    const plan2 = driver.planTurn(lease, { source, skill, maxParallel: 1, skipResearch: true })
+    const plan2 = restarted.planTurn(restartedLease, { source, skill, maxParallel: 1, skipResearch: true })
     const retry = plan2.dispatches.find((d) => d.workflowId === first.workflowId)
     expect(retry).toBeDefined()
     expect(retry!.assignmentId).not.toBe(first.assignmentId)
@@ -184,7 +228,7 @@ describe("T3TurnDriver end-to-end autonomous coding framework", () => {
     expect(readFileSync(briefMatch![1]!, "utf8")).toContain("previousInvalidAttempt")
     expect(readFileSync(briefMatch![1]!, "utf8")).toContain("promptDigest")
 
-    driver.confirmDispatch(lease, retry!.workflowId, retry!.assignmentId, {
+    restarted.confirmDispatch(restartedLease, retry!.workflowId, retry!.assignmentId, {
       taskId: "task-good-2",
       providerInstanceId: retry!.providerInstanceId,
       model: retry!.model,
@@ -193,7 +237,7 @@ describe("T3TurnDriver end-to-end autonomous coding framework", () => {
     })
     const binding2 = parseBriefBinding(String(retry!.arguments.task))
     // Worker returns fenced markdown JSON — accepted cleanly!
-    const okCompletion = await driver.completeTurn(lease, {
+    const okCompletion = await restarted.completeTurn(restartedLease, {
       workflowId: retry!.workflowId,
       assignmentId: retry!.assignmentId,
       wakeId: "wake-good-2",
@@ -215,7 +259,8 @@ describe("T3TurnDriver end-to-end autonomous coding framework", () => {
     })
     expect(okCompletion.outcome).toBe("applied")
     expect(okCompletion.phase).toBe("no-op")
-    expect(engine.get("sample-app", first.workflowId).value.invalidAttempts).toBe(0)
+    expect(restartedEngine.get("sample-app", first.workflowId).value.invalidAttempts).toBe(0)
+    expect((await restarted.completeTurn(restartedLease, input)).rejection).toEqual(badCompletion.rejection)
   })
 
   it("runs a complete cross-model cycle: intake -> implementation -> failing command verify -> repair -> passing verify -> independent review -> release -> PR -> Done", async () => {
@@ -691,5 +736,131 @@ describe("T3TurnDriver end-to-end autonomous coding framework", () => {
     const scheduleOut = JSON.parse(runCli(["schedule-spec", "--config", initOut.configPath]))
     expect(scheduleOut.tool).toBe("schedule_task")
     expect(scheduleOut.arguments.enabled).toBe(false)
+  })
+
+  it("blocks exported-command verification before executing host commands when protected candidatePolicy is active", async () => {
+    const repo = createSampleRepo()
+    const { config, engine: fixtureEngine, init, journal, lease, skill } = createDriverFixture(repo)
+    const sentinel = join(privateTempDir("t3-protected-sentinel-"), "must-not-exist")
+    const personas = [...fixtureEngine.personas.values()]
+    const protectedPolicyDigest = digest("protected-docker-verifier")
+    const candidatePolicy = {
+      version: 1 as const,
+      authorityDigest: digest("protected-authority"),
+      rules: [{ id: "all-files", pattern: "**/*", verifierPolicyDigest: protectedPolicyDigest }],
+      exemptions: []
+    }
+    const engine = new T3WorkflowEngine(journal, config.policy, personas, Date.now, candidatePolicy)
+    const driver = new T3TurnDriver(engine, config.coordinator)
+    const source = captureT3Source(repo)
+
+    const wfId = "wf-protected-cmd"
+    engine.intakeProposal(
+      lease,
+      wfId,
+      {
+        title: "Fix add",
+        problem: "add subtracts instead of adding",
+        goal: config.policy.goal,
+        lane: config.policy.lanes[0]!,
+        scope: ["math.mjs"],
+        acceptance: ["add(2,3) === 5"],
+        risk: "low",
+        estimatedTokens: 2000,
+        dependencies: [],
+        inspectedPaths: ["math.mjs"]
+      },
+      source,
+      { autoAdmit: true }
+    )
+
+    const implPlan = driver.planTurn(lease, { source, skill, maxParallel: 1, skipResearch: true })
+    const impl = implPlan.dispatches[0]!
+    driver.confirmDispatch(lease, wfId, impl.assignmentId, {
+      taskId: "task-impl-prot",
+      providerInstanceId: impl.providerInstanceId,
+      model: impl.model,
+      status: "running",
+      options: []
+    })
+    const wt = join(privateTempDir("t3-prot-wt-"), "impl")
+    git(repo, ["worktree", "add", "--detach", wt, "HEAD"])
+    writeFileSync(join(wt, "math.mjs"), "export function add(a, b) {\n  return a + b\n}\n")
+    git(wt, ["add", "math.mjs"])
+    git(wt, ["commit", "-m", "Fix add"])
+    const candidateSha = git(wt, ["rev-parse", "HEAD"])
+    await driver.completeTurn(lease, {
+      workflowId: wfId,
+      assignmentId: impl.assignmentId,
+      wakeId: "wake-impl-prot",
+      childWorktreePath: wt,
+      taskReceipt: {
+        taskId: "task-impl-prot",
+        providerInstanceId: impl.providerInstanceId,
+        model: impl.model,
+        status: "completed",
+        workState: "result_available",
+        hasPendingChildRuns: false,
+        hasPendingQuestion: false,
+        latestTerminalRunId: "run-impl-prot",
+        latestTerminalStatus: "completed",
+        summary: JSON.stringify({
+          ...parseBriefBinding(String(impl.arguments.task)),
+          result: { revision: candidateSha, summary: "Fixed add" }
+        })
+      }
+    })
+    git(repo, ["worktree", "remove", "--force", wt])
+
+    const verPlan = driver.planTurn(lease, { source, skill, maxParallel: 1, skipResearch: true })
+    const ver = verPlan.dispatches[0]!
+    expect(ver.role).toBe("verification")
+    driver.confirmDispatch(lease, wfId, ver.assignmentId, {
+      taskId: "task-ver-prot",
+      providerInstanceId: ver.providerInstanceId,
+      model: ver.model,
+      status: "running",
+      options: []
+    })
+
+    await expect(
+      driver.completeTurn(lease, {
+        workflowId: wfId,
+        assignmentId: ver.assignmentId,
+        wakeId: "wake-ver-prot",
+        privateVerifierRoot: init.privateVerifierRoot,
+        verifier: {
+          mode: "command",
+          commands: [
+            {
+              name: "must-not-run",
+              argv: [process.execPath, "-e", `require("node:fs").writeFileSync(${JSON.stringify(sentinel)}, "ran")`]
+            }
+          ],
+          timeoutMs: 10_000,
+          maxSourceBytes: 1024 * 1024,
+          maxFileBytes: 1024 * 1024
+        },
+        taskReceipt: {
+          taskId: "task-ver-prot",
+          providerInstanceId: ver.providerInstanceId,
+          model: ver.model,
+          status: "completed",
+          workState: "result_available",
+          hasPendingChildRuns: false,
+          hasPendingQuestion: false,
+          latestTerminalRunId: "run-ver-prot",
+          latestTerminalStatus: "completed",
+          summary: JSON.stringify({
+            ...parseBriefBinding(String(ver.arguments.task)),
+            result: { analysis: "Attempt command verify under protected policy" }
+          })
+        }
+      })
+    ).rejects.toThrow("Exported-command verification cannot satisfy protected candidate policy")
+
+    expect(existsSync(sentinel)).toBe(false)
+    expect(journal.effect(`verify:${ver.assignmentId}`)).toBeNull()
+    expect(engine.get(lease.projectId, wfId).value.invalidAttempts).toBe(0)
   })
 })

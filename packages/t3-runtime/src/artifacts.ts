@@ -7,12 +7,7 @@ import { assertVerificationCoverage } from "./authorization.js"
 import type { T3Journal, T3Lease } from "./journal.js"
 import { digest } from "./personas.js"
 import { assertT3CurrentSource, assertT3Source, captureT3Source, type T3Source } from "./source.js"
-import type {
-  T3Candidate,
-  T3Verification,
-  T3VerificationCommandEvidence,
-  T3WorkflowEngine,
-} from "./workflow.js"
+import type { T3Candidate, T3Verification, T3VerificationCommandEvidence, T3WorkflowEngine } from "./workflow.js"
 
 function git(repository: string, args: string[], buffer = 16 * 1024 * 1024): Buffer {
   return execFileSync("git", ["--no-optional-locks", "-C", repository, ...args], {

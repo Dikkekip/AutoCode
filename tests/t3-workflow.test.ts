@@ -221,6 +221,58 @@ describe("T3 committed-source custody", () => {
 })
 
 describe("T3 persona policy workflow", () => {
+  it("rejects exported-command verification at recording and acceptance under protected candidate policy", () => {
+    const f = fixture()
+    f.admit("one")
+    f.candidate("one")
+    const assignmentId = f.completed("one", "verification")
+    const item = f.engine.get(f.lease.projectId, "one").value
+    const revision = item.candidate!.revision
+    const evidence = {
+      authorizationDigest: item.authorization!.envelopeDigest,
+      coverageDigest: item.authorization!.coverage!.digest,
+      revision,
+      treeDigest: item.candidate!.treeDigest,
+      passed: true,
+      isolation: "exported-command" as const,
+      policyDigest: "d".repeat(64),
+      receiptDigest: "e".repeat(64)
+    }
+    expect(() => f.engine.recordVerification(f.lease, "one", assignmentId, evidence)).toThrow(
+      "Exported-command verification cannot satisfy protected candidate policy"
+    )
+    expect(f.engine.get(f.lease.projectId, "one").value).toEqual(item)
+    f.engine.recordVerification(f.lease, "one", assignmentId, { ...evidence, isolation: "protected" })
+    f.engine.recordReview(f.lease, "one", f.completed("one", "review"), {
+      revision,
+      accepted: true,
+      findings: [],
+      criteria: [{ criterion: "Expected behavior is verified", passed: true, evidence: "Fixture assertion" }]
+    })
+    const accepted = f.engine.get(f.lease.projectId, "one").value
+    expect(() => f.engine.assertAccepted(accepted, revision)).not.toThrow()
+    expect(() => f.engine.assertAccepted({ ...accepted, verification: evidence }, revision)).toThrow(
+      "Exported-command verification cannot satisfy protected acceptance"
+    )
+  })
+
+  it("exhausts the invalid-result retry budget without settling observed usage twice", () => {
+    const f = fixture({ maxInvalidRetries: 0 })
+    f.engine.startResearch(f.lease, "one", "backend-engineer", f.source)
+    const assignmentId = f.completed("one", "research")
+    const item = f.engine.rejectCompletedAssignment(f.lease, "one", assignmentId, {
+      code: "domain_validation_failed",
+      reason: "Research result omitted inspected paths"
+    })
+    expect(item.phase).toBe("rejected")
+    expect(item.assignments[0]).toMatchObject({ status: "invalid", resultApplied: false })
+    expect(f.journal.read(f.lease.projectId, "completion-rejected", assignmentId)?.value).toMatchObject({
+      code: "domain_validation_failed",
+      retriesRemaining: 0
+    })
+    expect(f.journal.db.prepare("SELECT kind FROM events WHERE kind='t3.workflow.usage-unknown'").all()).toHaveLength(1)
+  })
+
   it("preserves the research loop, deduplicates delivery IDs and retains explicit no-ops", () => {
     const f = fixture()
     const item = f.engine.startResearch(f.lease, "one", "backend-engineer", f.source)

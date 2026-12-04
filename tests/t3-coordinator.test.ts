@@ -47,8 +47,11 @@ function fixture(clock = Date.now) {
     "fixture"
   ])
   const source = captureT3Source(repository)
-  const journal = new T3Journal(join(dir, "journal.sqlite"), clock)
-  cleanups.push(() => journal.close())
+  const journalPath = join(dir, "journal.sqlite")
+  const journal = new T3Journal(journalPath, clock)
+  cleanups.push(() => {
+    if (journal.db.isOpen) journal.close()
+  })
   const lease = journal.acquire("autocode-project")!
   const personas = resolveT3Personas(loadProjectProfile("minimal-repo"))
   const engine = new T3WorkflowEngine(
@@ -168,6 +171,7 @@ function fixture(clock = Date.now) {
     repository,
     engine,
     journal,
+    journalPath,
     lease,
     coordinator,
     host,
@@ -255,24 +259,91 @@ describe("event-driven T3 coordinator", () => {
     expect(f.engine.get(f.lease.projectId, "research-one").value.phase).toBe("no-op")
   })
 
-  it("refuses pending descendants and forged output bindings", async () => {
+  it.each([
+    ["task identity", { taskId: "another-task" }, "mismatched host identity"],
+    ["provider", { providerInstanceId: "another-provider" }, "mismatched host identity"],
+    ["model", { model: "another-model" }, "mismatched host identity"],
+    ["non-terminal status", { status: "running" }, "not terminal"],
+    ["pending descendants", { hasPendingChildRuns: true }, "pending work"],
+    ["pending question", { hasPendingQuestion: true }, "a question"]
+  ] as const)("refuses a receipt with %s before settling", async (_name, override, error) => {
     const f = fixture()
     const { assignmentId } = await f.coordinator.dispatch(f.lease, "research-one", f.skill, 100)
-    f.setBehavior((name) =>
-      name === "task_status" ? { ...f.completedResult(), hasPendingChildRuns: true } : undefined
+    f.setBehavior((name) => (name === "task_status" ? { ...f.completedResult(), ...override } : undefined))
+    await expect(f.coordinator.onCompletionWake(f.lease, "research-one", assignmentId, "wake")).rejects.toThrow(error)
+    expect(f.engine.get(f.lease.projectId, "research-one").value.assignments.at(-1)?.status).toBe("running")
+    expect(f.journal.read(f.lease.projectId, "completion", assignmentId)).toBeNull()
+    expect(f.journal.read(f.lease.projectId, "completion-rejected", assignmentId)).toBeNull()
+  })
+
+  it.each([
+    "binding_mismatch",
+    "malformed_json"
+  ])("retains and deduplicates an invalid completion (%s)", async (code) => {
+    const f = fixture()
+    const { assignmentId } = await f.coordinator.dispatch(f.lease, "research-one", f.skill, 100)
+    const projectId = f.lease.projectId
+    f.journal.transaction(f.lease, () => {
+      const row = f.engine.get(projectId, "research-one")
+      row.value.assignments[0]!.promptDigest = "62fa9ba18bd51d0ae1e9c6b2dfa5d008a6caae85b6f75351c4397c8be73f045a"
+      f.journal.write("workflow", "research-one", row.value, row.version)
+    })
+    const receipt = f.completedResult()
+    receipt.summary =
+      code === "binding_mismatch"
+        ? JSON.stringify({
+            ...JSON.parse(receipt.summary),
+            promptDigest: "62fa9ba18bd51d0ae1e9c6b2dfa5d008a6c7de5878088"
+          })
+        : "{invalid"
+    f.setBehavior((name) => (name === "task_status" ? receipt : undefined))
+    const wake = () => f.coordinator.onCompletionWake(f.lease, "research-one", assignmentId, "wake-one")
+    const [result, concurrent] = await Promise.all([wake(), wake()])
+    expect(concurrent).toEqual(result)
+    expect(result).toMatchObject({ assignmentId, status: "invalid", observedStatus: "completed", code })
+    expect(await wake()).toEqual(result)
+    expect(f.journal.read(projectId, "completion", assignmentId)).toBeNull()
+    expect(f.journal.read(projectId, "completion-rejected", assignmentId)?.value).toMatchObject({
+      code,
+      ...(code === "binding_mismatch" ? { mismatchField: "promptDigest" } : {}),
+      rawSummary: receipt.summary,
+      rawReceipt: receipt,
+      wakeId: "wake-one",
+      runId: "host-run"
+    })
+    await expect(f.coordinator.applyCompletedResult(f.lease, "research-one", assignmentId)).rejects.toThrow(
+      "Observed completed assignment required"
     )
-    await expect(f.coordinator.onCompletionWake(f.lease, "research-one", assignmentId, "wake")).rejects.toThrow(
-      "pending work"
-    )
+    f.journal.release(f.lease)
+    f.journal.close()
+    const journal = new T3Journal(f.journalPath)
+    cleanups.push(() => journal.close())
+    const lease = journal.acquire(projectId)!
+    const engine = new T3WorkflowEngine(journal, f.engine.policy, [...f.engine.personas.values()])
+    const restarted = new T3Coordinator(engine, f.host, f.config)
+    expect(await restarted.onCompletionWake(lease, "research-one", assignmentId, "wake-restarted")).toEqual(result)
+    expect(f.calls.filter((call) => call.name === "task_status")).toHaveLength(2)
+    expect(engine.get(projectId, "research-one").value).toMatchObject({
+      invalidAttempts: 1,
+      assignments: [{ id: assignmentId, status: "invalid", runId: "host-run", resultApplied: false }],
+      verification: null
+    })
+    for (const kind of ["assignment.invalid", "t3.workflow.usage-unknown"])
+      expect(
+        journal.db.prepare("SELECT kind FROM events WHERE project=? AND kind=?").all(projectId, kind)
+      ).toHaveLength(1)
     f.setBehavior((name) =>
-      name === "task_status"
-        ? { ...f.completedResult(), summary: JSON.stringify({ assignmentId: "other" }) }
+      name === "delegate_task"
+        ? {
+            taskId: "replacement-task",
+            model: "fixture-model",
+            providerInstanceId: "codex-instance",
+            status: "running",
+            options: [{ id: "effort", value: "medium" }]
+          }
         : undefined
     )
-    await expect(f.coordinator.onCompletionWake(f.lease, "research-one", assignmentId, "wake")).rejects.toThrow(
-      "binding mismatch"
-    )
-    expect(f.journal.read(f.lease.projectId, "completion", assignmentId)).toBeNull()
+    expect((await restarted.dispatch(lease, "research-one", f.skill, 100)).assignmentId).not.toBe(assignmentId)
   })
 
   it("fails closed on unsupported tool restrictions, unavailable providers and wrong checkout binding", async () => {
@@ -420,7 +491,7 @@ it("retains long briefs intact across retries and rejects substituted files or u
   expect(() => retainT3DispatchBrief(path, "b".repeat(64), content, {})).toThrow("private")
 })
 
-it("commits the dispatch snapshot, budget, assignment and effect atomically and retains unknown usage", async () => {
+it.each(["bound", "invalid"])("retains unknown usage for a %s completion after atomic dispatch", async (kind) => {
   const f = fixture()
   const budget = {
     version: 1 as const,
@@ -456,8 +527,11 @@ it("commits the dispatch snapshot, budget, assignment and effect atomically and 
   expect(engine.get(f.lease.projectId, "research-one").value.assignments).toHaveLength(1)
   expect(f.journal.effect(`delegate:${dispatched.assignmentId}`)?.status).toBe("confirmed")
   expect(f.journal.list(f.lease.projectId, "budget-window")).toHaveLength(4)
-  f.setBehavior((name) => (name === "task_status" ? f.completedResult() : undefined))
+  const receipt = f.completedResult()
+  if (kind === "invalid") receipt.summary = "{invalid"
+  f.setBehavior((name) => (name === "task_status" ? receipt : undefined))
   await coordinator.onCompletionWake(f.lease, "research-one", dispatched.assignmentId, "budget-completed")
+  await coordinator.onCompletionWake(f.lease, "research-one", dispatched.assignmentId, "budget-duplicate")
   expect(f.journal.read(f.lease.projectId, "budget-reservation", dispatched.assignmentId)?.value).toMatchObject({
     state: "unknown",
     actual: {}
@@ -465,6 +539,7 @@ it("commits the dispatch snapshot, budget, assignment and effect atomically and 
   expect(f.journal.list(f.lease.projectId, "budget-window").map((r) => r.value)).toEqual(
     Array.from({ length: 4 }, () => ({ reserved: { tokens: 100, actions: 1 }, consumed: {} }))
   )
+  expect(f.journal.db.prepare("SELECT kind FROM events WHERE kind='budget.unknown'").all()).toHaveLength(1)
 })
 
 it("imports bound research/planner results and reports complete pre-admission usage through each cutoff", async () => {

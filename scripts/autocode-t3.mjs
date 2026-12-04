@@ -1,6 +1,8 @@
+import { execFileSync } from "node:child_process"
 import { createHash } from "node:crypto"
-import { existsSync, mkdirSync, readFileSync, realpathSync, statSync } from "node:fs"
-import { dirname, isAbsolute, join, relative } from "node:path"
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync } from "node:fs"
+import { dirname, isAbsolute, join, relative, resolve } from "node:path"
+import { DatabaseSync } from "node:sqlite"
 import { fileURLToPath } from "node:url"
 import { loadProjectProfile, validateProjectProfile } from "../packages/project-profiles/dist/index.js"
 import {
@@ -8,6 +10,7 @@ import {
   digest,
   doctorT3Project,
   initT3Project,
+  inspectT3Snapshot,
   resolveT3Personas,
   T3Journal,
   T3TurnDriver,
@@ -24,6 +27,7 @@ Usage:
   node scripts/autocode-t3.mjs doctor --config ABS
   node scripts/autocode-t3.mjs board --config ABS [--json]
   node scripts/autocode-t3.mjs explain --config ABS --workflow ID
+  node scripts/autocode-t3.mjs snapshot --config ABS
   node scripts/autocode-t3.mjs propose --config ABS (--file ABS | --title TEXT --problem TEXT --scope CSV --acceptance CSV) [--lane NAME] [--risk low|medium|high] [--estimated-tokens N] [--auto-admit] [--source-kind operator|issue] [--external-key KEY]
   node scripts/autocode-t3.mjs next --config ABS [--max-parallel N] [--skip-research] [--capabilities-file ABS]
   node scripts/autocode-t3.mjs mark-sent --config ABS --effect EFFECT_ID
@@ -72,33 +76,142 @@ function readJsonArg(flags, fileFlag, jsonFlag) {
   throw new Error(`One of ${fileFlag} or ${jsonFlag} is required`)
 }
 
-function loadRuntime(configPath) {
+function readTaskReceipt(flags) {
+  const receipt = readJsonArg(flags, "--receipt-file", "--receipt-json")
+  if (typeof receipt?.taskId !== "string" || !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$/.test(receipt.taskId))
+    throw new Error("Task receipt requires a valid taskId")
+  return receipt
+}
+
+function assertReceiptBinding(engine, projectKey, workflowId, assignmentId, receipt, confirming) {
+  const assignment = engine.get(projectKey, workflowId).value.assignments.find((entry) => entry.id === assignmentId)
+  if (!assignment) throw new Error("Assignment does not belong to this workflow")
+
+  if (confirming) {
+    if (!["prepared", "running"].includes(assignment.status))
+      throw new Error("Dispatch confirmation requires an active assignment")
+    const retainedTaskId = engine.journal.effect(`delegate:${assignmentId}`)?.result?.taskId
+    if (retainedTaskId && retainedTaskId !== receipt.taskId)
+      throw new Error("Receipt taskId does not match the retained dispatch receipt")
+    if (
+      engine.journal
+        .list(projectKey, "workflow")
+        .some(({ value }) =>
+          value.assignments.some((entry) => entry.id !== assignmentId && entry.taskId === receipt.taskId)
+        )
+    )
+      throw new Error("Task reused for another responsibility")
+    // A prepared assignment obtains its taskId from the first confirmed host receipt.
+    if (!assignment.taskId && assignment.status === "prepared") return
+  }
+
+  if (!assignment.taskId || assignment.taskId !== receipt.taskId)
+    throw new Error("Receipt taskId does not match the journaled assignment")
+}
+
+function resolveWorktree(repository, input) {
+  try {
+    if (!isAbsolute(input)) throw new Error("Expected an absolute worktree path")
+    const worktree = realpathSync(input)
+    const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")))
+    const git = (directory, ...args) =>
+      execFileSync("git", ["--no-optional-locks", "-C", directory, ...args], {
+        encoding: "utf8",
+        env: { ...env, GIT_NO_LAZY_FETCH: "1", GIT_TERMINAL_PROMPT: "0" },
+        stdio: ["ignore", "pipe", "pipe"],
+        timeout: 10_000
+      })
+    const gitPath = (directory, ...args) => realpathSync(git(directory, "rev-parse", ...args).replace(/\n$/, ""))
+    const common = (directory) => gitPath(directory, "--path-format=absolute", "--git-common-dir")
+    if (
+      worktree === repository ||
+      gitPath(repository, "--show-toplevel") !== repository ||
+      gitPath(worktree, "--show-toplevel") !== worktree ||
+      common(worktree) !== common(repository) ||
+      !git(repository, "worktree", "list", "--porcelain", "-z").split("\0").includes(`worktree ${worktree}`)
+    )
+      throw new Error("Worktree is outside the configured repository's worktree family")
+    return worktree
+  } catch {
+    throw new Error("--worktree must resolve to a separate registered Git worktree of the configured repository")
+  }
+}
+
+function loadConfig(configPath) {
   if (!configPath || !isAbsolute(configPath)) throw new Error("Absolute --config path is required")
   const config = JSON.parse(readBounded(configPath))
   for (const key of ["repository", "journalPath", "skillFile", "privateVerifierRoot"]) {
-    if (typeof config[key] !== "string" || !isAbsolute(config[key])) throw new Error(`Absolute ${key} required`)
+    if (typeof config?.[key] !== "string" || !isAbsolute(config[key])) throw new Error(`Absolute ${key} required`)
   }
-  const repository = realpathSync(config.repository)
-  for (const directory of [dirname(config.journalPath), config.privateVerifierRoot]) {
-    mkdirSync(directory, { recursive: true, mode: 0o700 })
-    const metadata = statSync(directory)
-    const fromRepository = relative(repository, realpathSync(directory))
+  return config
+}
+
+function assertPrivateDirectory(directory, repository) {
+  const metadata = statSync(directory)
+  const canonical = realpathSync(directory)
+  const fromRepository = relative(repository, canonical)
+  if (
+    !metadata.isDirectory() ||
+    canonical !== directory ||
+    metadata.uid !== process.getuid?.() ||
+    (metadata.mode & 0o077) !== 0 ||
+    (!fromRepository.startsWith("../") && !isAbsolute(fromRepository))
+  ) {
+    throw new Error("State and verifier directories must be canonical, private (0700) and outside the repository")
+  }
+}
+
+function openInspectionJournal(path, repository) {
+  if (!existsSync(path)) throw new Error("Journal is absent. Run an explicit workflow command to initialize it.")
+  if (resolve(path) !== path) throw new Error("Journal path must be canonical")
+  assertPrivateDirectory(dirname(path), repository)
+  for (const candidate of [path, `${path}-wal`, `${path}-shm`, `${path}-journal`]) {
+    if (candidate !== path && !existsSync(candidate)) continue
+    const metadata = lstatSync(candidate)
     if (
-      realpathSync(directory) !== directory ||
+      !metadata.isFile() ||
       metadata.uid !== process.getuid?.() ||
       (metadata.mode & 0o077) !== 0 ||
-      (!fromRepository.startsWith("../") && !isAbsolute(fromRepository))
-    ) {
-      throw new Error("State and verifier directories must be canonical, private (0700) and outside the repository")
-    }
+      metadata.nlink !== 1
+    )
+      throw new Error("Journal and sidecars must be private, owned regular files with one link")
   }
+
+  const db = new DatabaseSync(path, { readOnly: true })
+  try {
+    db.exec("BEGIN")
+    if (
+      db.prepare("PRAGMA application_id").get().application_id !== 0x41543331 ||
+      db.prepare("PRAGMA user_version").get().user_version !== 1
+    )
+      throw new Error("Not a supported AutoCode T3 journal")
+    // Reuse the journal's query methods without running its writer constructor.
+    return {
+      db,
+      close: () => db.close(),
+      read: T3Journal.prototype.read,
+      list: T3Journal.prototype.list,
+      effects: T3Journal.prototype.effects
+    }
+  } catch (error) {
+    db.close()
+    throw error
+  }
+}
+
+function loadDriver(config, journal) {
   const profile = config.profilePath
     ? validateProjectProfile(JSON.parse(readBounded(config.profilePath)))
     : loadProjectProfile(config.profileId)
-  const journal = new T3Journal(config.journalPath)
-  const engine = new T3WorkflowEngine(journal, config.policy, resolveT3Personas(profile))
-  const driver = new T3TurnDriver(engine, config.coordinator)
-  return { config, repository, journal, engine, driver }
+  const engine = new T3WorkflowEngine(
+    journal,
+    config.policy,
+    resolveT3Personas(profile),
+    Date.now,
+    config.candidatePolicy,
+    config.budgetPolicy
+  )
+  return { engine, driver: new T3TurnDriver(engine, config.coordinator) }
 }
 
 function formatBoardText(board) {
@@ -157,19 +270,47 @@ if (command === "doctor") {
   process.exit()
 }
 
-const { config, repository, journal, engine, driver } = loadRuntime(String(flags.get("--config") ?? ""))
 const out = (value) => console.log(JSON.stringify(value, null, 2))
 let lease = null
+let journal
 
 try {
-  if (command === "board") {
-    const board = driver.boardReport(config.projectKey)
-    if (flags.get("--json")) out(board)
-    else console.log(formatBoardText(board))
-  } else if (command === "explain") {
-    const workflowId = String(flags.get("--workflow") ?? "")
-    if (!workflowId) throw new Error("explain requires --workflow")
-    out(driver.explainWorkflow(config.projectKey, workflowId))
+  const config = loadConfig(String(flags.get("--config") ?? ""))
+  const repository = realpathSync(config.repository)
+  const inspecting = ["board", "explain", "snapshot"].includes(command)
+  const completing = command === "complete-turn"
+  const confirming =
+    command === "confirm-dispatch" || (command === "reconcile" && flags.get("--outcome") === "confirmed")
+  let receipt
+  let childWorktreePath
+
+  if (completing && config.candidatePolicy != null && config.verifier?.mode === "command")
+    throw new Error(
+      'A protected candidatePolicy requires the protected Docker verifier. mode: "command" (exported-command) is incompatible.'
+    )
+
+  if (completing || confirming) {
+    receipt = readTaskReceipt(flags)
+    if (flags.has("--worktree")) childWorktreePath = resolveWorktree(repository, String(flags.get("--worktree")))
+    if (!existsSync(config.journalPath)) throw new Error("No journaled assignment: project journal is absent")
+  }
+
+  if (inspecting) {
+    journal = openInspectionJournal(config.journalPath, repository)
+    if (command === "snapshot") {
+      out(inspectT3Snapshot(journal, config.projectKey))
+    } else {
+      const { driver } = loadDriver(config, journal)
+      if (command === "board") {
+        const board = driver.boardReport(config.projectKey)
+        if (flags.get("--json")) out(board)
+        else console.log(formatBoardText(board))
+      } else {
+        const workflowId = String(flags.get("--workflow") ?? "")
+        if (!workflowId) throw new Error("explain requires --workflow")
+        out(driver.explainWorkflow(config.projectKey, workflowId))
+      }
+    }
   } else if (command === "schedule-spec") {
     const everyMs = Number(flags.get("--every-ms") ?? config.scheduleEveryMs ?? 900_000)
     if (!Number.isSafeInteger(everyMs) || everyMs < 60_000) throw new Error("--every-ms must be >= 60000")
@@ -190,6 +331,12 @@ try {
       }
     })
   } else {
+    for (const directory of [dirname(config.journalPath), config.privateVerifierRoot]) {
+      mkdirSync(directory, { recursive: true, mode: 0o700 })
+      assertPrivateDirectory(directory, repository)
+    }
+    journal = new T3Journal(config.journalPath)
+    const { engine, driver } = loadDriver(config, journal)
     const verifierTimeout = config.verifier?.timeoutMs ?? 120_000
     lease = journal.acquire(config.projectKey, Math.max(120_000, verifierTimeout + 60_000))
     if (!lease) throw new Error("Another coordinator holds the project lease; retry once it finishes")
@@ -278,7 +425,7 @@ try {
       const workflowId = String(flags.get("--workflow") ?? "")
       const assignmentId = String(flags.get("--assignment") ?? "")
       if (!workflowId || !assignmentId) throw new Error("confirm-dispatch requires --workflow and --assignment")
-      const receipt = readJsonArg(flags, "--receipt-file", "--receipt-json")
+      assertReceiptBinding(engine, config.projectKey, workflowId, assignmentId, receipt, true)
       out(driver.confirmDispatch(lease, workflowId, assignmentId, receipt))
     } else if (command === "complete-turn") {
       const workflowId = String(flags.get("--workflow") ?? "")
@@ -286,14 +433,13 @@ try {
       const wakeId = String(flags.get("--wake") ?? "")
       if (!workflowId || !assignmentId || !wakeId)
         throw new Error("complete-turn requires --workflow, --assignment and --wake")
-      const taskReceipt = readJsonArg(flags, "--receipt-file", "--receipt-json")
-      const childWorktreePath = flags.get("--worktree") ? String(flags.get("--worktree")) : undefined
+      assertReceiptBinding(engine, config.projectKey, workflowId, assignmentId, receipt, false)
       out(
         await driver.completeTurn(lease, {
           workflowId,
           assignmentId,
           wakeId,
-          taskReceipt,
+          taskReceipt: receipt,
           childWorktreePath,
           verifier: config.verifier,
           privateVerifierRoot: config.privateVerifierRoot
@@ -349,7 +495,8 @@ try {
       if (outcome === "confirmed") {
         if (!workflowId || !assignmentId)
           throw new Error("confirmed reconciliation requires --workflow and --assignment")
-        const receipt = readJsonArg(flags, "--receipt-file", "--receipt-json")
+        if (effectId !== `delegate:${assignmentId}`) throw new Error("Dispatch effect does not match the assignment")
+        assertReceiptBinding(engine, config.projectKey, workflowId, assignmentId, receipt, true)
         out(driver.reconcileEffect(lease, effectId, { outcome: "confirmed", workflowId, assignmentId, receipt }))
       } else {
         const reason = String(flags.get("--reason") ?? "Operator reconciled absent")
@@ -370,5 +517,5 @@ try {
       // Lease expired or released.
     }
   }
-  journal.close()
+  journal?.close()
 }
