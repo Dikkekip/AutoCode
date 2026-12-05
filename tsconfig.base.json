@@ -16,6 +16,7 @@
     "sourceMap": true,
     "verbatimModuleSyntax": true,
     "paths": {
+      "@autocode/t3-runtime": ["./packages/t3-runtime/src/index.ts"],
       "@openclaw/domain": ["./packages/domain/src/index.ts"],
       "@openclaw/evaluation": ["./packages/evaluation/src/index.ts"],
       "@openclaw/os-adapters": ["./packages/os-adapters/src/index.ts"],
@@ -34,7 +35,8 @@
       "@openclaw/core-runtime": ["./packages/core-runtime/src/index.ts"],
       "@openclaw/adapter-codex-local": ["./packages/adapters/codex-local/src/index.ts"],
       "@openclaw/adapter-gemini-local": ["./packages/adapters/gemini-local/src/index.ts"],
-      "@openclaw/adapter-azure-foundry": ["./packages/adapters/azure-foundry/src/index.ts"]
+      "@openclaw/adapter-azure-foundry": ["./packages/adapters/azure-foundry/src/index.ts"],
+      "@autocode/governance-runtime": ["./packages/governance-runtime/src/index.ts"]
     }
   }
 }

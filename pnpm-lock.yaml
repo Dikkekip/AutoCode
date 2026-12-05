@@ -15,6 +15,9 @@ importers:
       '@biomejs/biome':
         specifier: ^2.4.11
         version: 2.4.11
+      '@openclaw/core-runtime':
+        specifier: workspace:*
+        version: link:packages/core-runtime
       '@types/node':
         specifier: ^24.10.1
         version: 24.12.0
@@ -113,6 +116,9 @@ importers:
 
   packages/core-runtime:
     dependencies:
+      '@autocode/governance-runtime':
+        specifier: workspace:*
+        version: link:../governance-runtime
       '@openclaw/audit-runtime':
         specifier: workspace:*
         version: link:../audit-runtime
@@ -182,6 +188,12 @@ importers:
         specifier: workspace:*
         version: link:../telemetry
 
+  packages/governance-runtime:
+    dependencies:
+      '@openclaw/domain':
+        specifier: workspace:*
+        version: link:../domain
+
   packages/memory-runtime:
     dependencies:
       '@openclaw/audit-runtime':
@@ -218,6 +230,27 @@ importers:
         version: 0.8.3
 
   packages/source-citations: {}
+
+  packages/t3-runtime:
+    dependencies:
+      '@autocode/governance-runtime':
+        specifier: workspace:*
+        version: link:../governance-runtime
+      '@openclaw/domain':
+        specifier: workspace:*
+        version: link:../domain
+      '@openclaw/evaluation':
+        specifier: workspace:*
+        version: link:../evaluation
+      '@openclaw/memory-runtime':
+        specifier: workspace:*
+        version: link:../memory-runtime
+      '@openclaw/os-adapters':
+        specifier: workspace:*
+        version: link:../os-adapters
+      '@openclaw/project-profiles':
+        specifier: workspace:*
+        version: link:../project-profiles
 
   packages/team-router:
     dependencies:

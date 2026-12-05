@@ -1,0 +1,29 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "composite": true,
+    "rootDir": "src",
+    "outDir": "dist"
+  },
+  "include": ["src/**/*.ts"],
+  "references": [
+    {
+      "path": "../domain"
+    },
+    {
+      "path": "../project-profiles"
+    },
+    {
+      "path": "../os-adapters"
+    },
+    {
+      "path": "../governance-runtime"
+    },
+    {
+      "path": "../evaluation"
+    },
+    {
+      "path": "../memory-runtime"
+    }
+  ]
+}

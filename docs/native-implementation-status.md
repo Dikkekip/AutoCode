@@ -52,3 +52,23 @@ This is a capability and limitation map for the current native runtime. Workboar
 Keep native execution paused while migrating policy, ownership and evidence. Register independent verification authority, exact CI requirements, skill snapshots and measured capabilities through authenticated operator code. Configure explicit conservative budgets and deployment target/known-good identity before any staged application canary. Observe retained outcomes for the reviewed window before considering scope promotion. No production deployment, provider benchmark or unattended autonomy activation was performed as part of this implementation.
 
 See `native-evidence-maintenance.md`, `native-capability-routing.md`, `native-evidence-view.md`, `native-pause-control.md` and the native canary runbook for operational boundaries. Retain private backups outside release exports. 
+
+## Cycle 2 shared governance extraction
+
+Native context, committed-change risk/coverage, budget arithmetic, problem identity,
+capability eligibility, immutable skill/bundle validation, human/mode checks, health
+decoding and notification quiet hours use public `@autocode/governance-runtime`
+exports. Native stores, authentication, artifacts and execution adapters stay native.
+This refactor does not certify a T3 host, deployment, release or changed OpenClaw
+integration. The [T3 feature matrix](t3-feature-matrix.md) records separate source,
+fixtures, opt-in adoption and partial capabilities. Native/controlled tests are
+separate from actual-input and runtime qualification.
+
+The bounded T3 governance successor reuses the complete rejected5ad delta against
+accepted9b while correcting full-lifecycle usage projection and independently
+derived committed material evidence at research/planner import. See
+`t3-autonomy.md` and the row21/33/36 successor addendum in `t3-feature-matrix.md`
+for exact source contracts, bounded failure modes and controlled tests. Native
+adapters remain unchanged by these two corrections. The exhausted predecessor and
+original frozen history remain unaccepted; fresh exact-candidate gates and cycles3/4
+are still required. This is no claim of installed adoption or completed parity.
