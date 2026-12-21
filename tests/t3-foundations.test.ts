@@ -185,6 +185,8 @@ describe("T3 journal filesystem admission", () => {
     const dir = privateDirectory()
     const path = join(dir, "journal.sqlite")
     writeFileSync(path, "", { mode: 0o640 })
+    // Reproduce the nonprivate input even under the continuous service's 0077 umask.
+    chmodSync(path, 0o640)
     expect(() => new T3Journal(path)).toThrow("private, owned regular file")
     expect(statSync(path).mode & 0o777).toBe(0o640)
     chmodSync(path, 0o600)
@@ -220,6 +222,7 @@ describe("T3 journal filesystem admission", () => {
     writeFileSync(path, "", { mode: 0o600 })
     const sidecar = `${path}${suffix}`
     writeFileSync(sidecar, "sidecar bytes", { mode: 0o640 })
+    chmodSync(sidecar, 0o640)
     const before = readFileSync(sidecar)
     expect(() => new T3Journal(path)).toThrow("private, owned regular file")
     expect(statSync(sidecar).mode & 0o777).toBe(0o640)

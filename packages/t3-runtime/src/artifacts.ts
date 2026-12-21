@@ -311,6 +311,8 @@ export function collectT3DiffContext(source: T3Source, candidate: T3Candidate, m
 export interface T3CommandVerifierStep {
   name: string
   argv: string[]
+  /** Require the trusted launcher to attest execution of this step on the bound revisions. */
+  requireCompletionMarker?: boolean
   /** Optional relative subdirectory inside the exported candidate workspace. */
   cwd?: string
   timeoutMs?: number
@@ -445,6 +447,8 @@ export async function verifyT3CandidateCommands(input: {
     if (
       typeof step.name !== "string" ||
       !step.name.trim() ||
+      (step.requireCompletionMarker !== undefined && typeof step.requireCompletionMarker !== "boolean") ||
+      (step.requireCompletionMarker && !/^[a-zA-Z0-9_.-]+$/.test(step.name)) ||
       !Array.isArray(step.argv) ||
       !step.argv.length ||
       step.argv.some((arg) => typeof arg !== "string" || !arg || arg.includes("\0"))
@@ -532,6 +536,9 @@ export async function verifyT3CandidateCommands(input: {
     for (const key of policy.allowEnv ?? []) {
       if (process.env[key] !== undefined) baseEnv[key] = process.env[key]
     }
+    // Let a trusted command examine the exact admitted diff even if origin/main moves.
+    baseEnv.AUTOCODE_BASE_SHA = source.revision
+    baseEnv.AUTOCODE_CANDIDATE_SHA = candidate.revision
 
     const commandResults: T3VerificationCommandEvidence[] = []
     let allPassed = true
@@ -548,8 +555,12 @@ export async function verifyT3CandidateCommands(input: {
         env: baseEnv,
         ...(input.signal ? { signal: input.signal } : {})
       })
+      if (step.requireCompletionMarker) {
+        const marker = `AUTOCODE_VERIFIED ${source.revision} ${candidate.revision} ${step.name}`
+        result.completionConfirmed = result.stdoutTail.trimEnd().split(/\r?\n/).at(-1) === marker
+      }
       commandResults.push(result)
-      if (result.exitCode !== 0 || result.timedOut) {
+      if (result.exitCode !== 0 || result.timedOut || result.completionConfirmed === false) {
         allPassed = false
         break
       }

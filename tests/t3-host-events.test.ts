@@ -218,4 +218,39 @@ describe("T3 host events", () => {
       generation: 2
     })
   })
+
+  it("accepts percent-encoded T3 taskId and double-encoded latestTerminalRunId values", () => {
+    const dir = mkdtempSync(join(tmpdir(), "t3-host-events-pct-"))
+    cleanup.push(() => rmSync(dir, { force: true, recursive: true }))
+    const journal = new T3Journal(join(dir, "journal.sqlite"))
+    cleanup.push(() => journal.close())
+    const lease = journal.acquire("project")!
+    const encodedBinding = {
+      workflowId: "0b3e273552d0e5e302fd5bbad9d9c55613cbf43a28b22a1fe72511ada015b584",
+      assignmentId: "4155033d61a3472bacf0d9127ca89593b0e4e499b2ca578eb0fbb2ec677a1da3",
+      taskId:
+        "node:delegated-task:command%3Amcp%3Aada5cd9a-5d7d-4408-9412-36a17357451a%3Adelegate-task%3A4155033d61a3472bacf0d9127ca89593b0e4e499b2ca578eb0fbb2ec677a1da3"
+    }
+    journal.transaction(lease, () => {
+      journal.write(
+        "workflow",
+        encodedBinding.workflowId,
+        {
+          id: encodedBinding.workflowId,
+          assignments: [
+            { id: encodedBinding.assignmentId, taskId: encodedBinding.taskId, status: "running", runId: null }
+          ]
+        },
+        0
+      )
+    })
+    const wake: T3HostWake = {
+      ...encodedBinding,
+      kind: "completion",
+      status: "completed",
+      latestTerminalRunId:
+        "run:thread:thread%3Adelegated-task%3Acommand%253Amcp%253Aada5cd9a-5d7d-4408-9412-36a17357451a%253Adelegate-task%253A4155033d61a3472bacf0d9127ca89593b0e4e499b2ca578eb0fbb2ec677a1da3:ordinal:1"
+    }
+    expect(coalesceHostWakes(journal, lease, [wake, wake])).toEqual(["import", "duplicate"])
+  })
 })

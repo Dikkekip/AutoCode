@@ -16,6 +16,8 @@ import {
   T3TurnDriver,
   T3WorkflowEngine
 } from "../packages/t3-runtime/dist/index.js"
+import { assertNativeStopped, assertSendAllowed, subscriptionPlan, subscriptionStatus, tick } from "./t3-admission.mjs"
+import { readQuotas } from "./t3-subscriptions.mjs"
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const defaultRoleContractPath = join(__dirname, "..", "docs", "t3-role-contract.md")
@@ -25,6 +27,11 @@ const usage = `AutoCode T3 — turn-based autonomous coding framework for T3 Cod
 Usage:
   node scripts/autocode-t3.mjs init --repository ABS --state-dir ABS --project-key KEY --parent-thread ID --project-id ID --goal TEXT --provider ID --model ID [--review-provider ID --review-model ID] [--force]
   node scripts/autocode-t3.mjs doctor --config ABS
+  node scripts/autocode-t3.mjs quota --config ABS
+  node scripts/autocode-t3.mjs status --config ABS
+  node scripts/autocode-t3.mjs tick --config ABS [--apply]
+  node scripts/autocode-t3.mjs deliver --config ABS --workflow ID [--apply [--connector]]
+  node scripts/autocode-t3.mjs release --config ABS [--apply]
   node scripts/autocode-t3.mjs board --config ABS [--json]
   node scripts/autocode-t3.mjs explain --config ABS --workflow ID
   node scripts/autocode-t3.mjs snapshot --config ABS
@@ -37,10 +44,11 @@ Usage:
   node scripts/autocode-t3.mjs close --config ABS --workflow ID --candidate SHA --merged SHA --evidence TEXT
   node scripts/autocode-t3.mjs reconcile --config ABS --effect EFFECT_ID --outcome confirmed|reconciled-absent [--workflow ID --assignment ID] [--receipt-file ABS | --receipt-json JSON | --reason TEXT]
   node scripts/autocode-t3.mjs pause|resume|freeze --config ABS [--reason TEXT]
+  node scripts/autocode-t3.mjs revoke-verification --config ABS --workflow ID --candidate SHA --receipt-digest SHA256 --reason TEXT
   node scripts/autocode-t3.mjs cancel --config ABS --workflow ID --reason TEXT
   node scripts/autocode-t3.mjs schedule-spec --config ABS [--every-ms N]`
 
-const BOOLEAN_FLAGS = new Set(["--force", "--json", "--skip-research", "--auto-admit"])
+const BOOLEAN_FLAGS = new Set(["--force", "--json", "--skip-research", "--auto-admit", "--apply", "--connector"])
 
 function parseArgs(argv) {
   const [command, ...rest] = argv
@@ -78,7 +86,7 @@ function readJsonArg(flags, fileFlag, jsonFlag) {
 
 function readTaskReceipt(flags) {
   const receipt = readJsonArg(flags, "--receipt-file", "--receipt-json")
-  if (typeof receipt?.taskId !== "string" || !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$/.test(receipt.taskId))
+  if (typeof receipt?.taskId !== "string" || !/^[A-Za-z0-9][A-Za-z0-9_.:%-]{0,511}$/.test(receipt.taskId))
     throw new Error("Task receipt requires a valid taskId")
   return receipt
 }
@@ -140,6 +148,8 @@ function resolveWorktree(repository, input) {
 function loadConfig(configPath) {
   if (!configPath || !isAbsolute(configPath)) throw new Error("Absolute --config path is required")
   const config = JSON.parse(readBounded(configPath))
+  if (Boolean(config.continuous) !== Boolean(config.subscriptionQuota))
+    throw new Error("Continuous T3 operation requires both the coordinator and subscription controls")
   for (const key of ["repository", "journalPath", "skillFile", "privateVerifierRoot"]) {
     if (typeof config?.[key] !== "string" || !isAbsolute(config[key])) throw new Error(`Absolute ${key} required`)
   }
@@ -159,6 +169,14 @@ function assertPrivateDirectory(directory, repository) {
   ) {
     throw new Error("State and verifier directories must be canonical, private (0700) and outside the repository")
   }
+}
+
+function openProjectJournal(config, repository) {
+  for (const directory of [dirname(config.journalPath), config.privateVerifierRoot]) {
+    mkdirSync(directory, { recursive: true, mode: 0o700 })
+    assertPrivateDirectory(directory, repository)
+  }
+  return new T3Journal(config.journalPath)
 }
 
 function openInspectionJournal(path, repository) {
@@ -211,7 +229,7 @@ function loadDriver(config, journal) {
     config.candidatePolicy,
     config.budgetPolicy
   )
-  return { engine, driver: new T3TurnDriver(engine, config.coordinator) }
+  return { engine, driver: new T3TurnDriver(engine, config.coordinator), profile }
 }
 
 function formatBoardText(board) {
@@ -277,7 +295,7 @@ let journal
 try {
   const config = loadConfig(String(flags.get("--config") ?? ""))
   const repository = realpathSync(config.repository)
-  const inspecting = ["board", "explain", "snapshot"].includes(command)
+  const inspecting = ["board", "explain", "snapshot", "status"].includes(command)
   const completing = command === "complete-turn"
   const confirming =
     command === "confirm-dispatch" || (command === "reconcile" && flags.get("--outcome") === "confirmed")
@@ -295,13 +313,18 @@ try {
     if (!existsSync(config.journalPath)) throw new Error("No journaled assignment: project journal is absent")
   }
 
-  if (inspecting) {
+  if (command === "quota") {
+    out(await readQuotas(config.subscriptionQuota))
+  } else if (inspecting) {
+    const quotas = command === "status" ? await readQuotas(config.subscriptionQuota) : undefined
     journal = openInspectionJournal(config.journalPath, repository)
     if (command === "snapshot") {
       out(inspectT3Snapshot(journal, config.projectKey))
     } else {
-      const { driver } = loadDriver(config, journal)
-      if (command === "board") {
+      const { engine, driver } = loadDriver(config, journal)
+      if (command === "status") {
+        out(subscriptionStatus({ config, engine, driver }, quotas))
+      } else if (command === "board") {
         const board = driver.boardReport(config.projectKey)
         if (flags.get("--json")) out(board)
         else console.log(formatBoardText(board))
@@ -330,18 +353,57 @@ try {
         prompt: `Run the AutoCode T3 loop for config ${config.journalPath.replace(/evidence\.sqlite$/, "config.json")}. Follow skills/autocode-t3/SKILL.md: call autocode-t3 next, invoke delegate_task for planned dispatches, confirm-dispatch, and end the turn.`
       }
     })
+  } else if (command === "release") {
+    const delivery = config.continuous?.delivery
+    if (config.projectKey !== "lawyerrag-continuous" || delivery?.release !== true || delivery.deploy !== true)
+      throw new Error("No LawyerRAG autorelease configuration")
+    journal = openProjectJournal(config, repository)
+    const { engine, profile } = loadDriver(config, journal)
+    const { runRelease } = await import("../profiles/lawyerrag/t3-release.mjs")
+    const { assertPolicy } = await import("../profiles/lawyerrag/t3-checks.mjs")
+    out(
+      await runRelease(
+        { config, engine, journal, profile, assertNativeStopped, assertPolicyFn: assertPolicy },
+        { apply: Boolean(flags.get("--apply")) }
+      )
+    )
   } else {
-    for (const directory of [dirname(config.journalPath), config.privateVerifierRoot]) {
-      mkdirSync(directory, { recursive: true, mode: 0o700 })
-      assertPrivateDirectory(directory, repository)
-    }
-    journal = new T3Journal(config.journalPath)
-    const { engine, driver } = loadDriver(config, journal)
-    const verifierTimeout = config.verifier?.timeoutMs ?? 120_000
-    lease = journal.acquire(config.projectKey, Math.max(120_000, verifierTimeout + 60_000))
-    if (!lease) throw new Error("Another coordinator holds the project lease; retry once it finishes")
+    journal = openProjectJournal(config, repository)
+    const { engine, driver, profile } = loadDriver(config, journal)
+    const stepDefaultTimeout = config.verifier?.timeoutMs ?? 120_000
+    const verifierBudget =
+      config.verifier?.mode === "command" && Array.isArray(config.verifier.commands) && config.verifier.commands.length
+        ? Math.min(
+            config.verifier.commands.reduce((sum, step) => sum + (step?.timeoutMs ?? stepDefaultTimeout), 0),
+            600_000
+          )
+        : stepDefaultTimeout
+    lease = journal.acquire(config.projectKey, Math.max(120_000, verifierBudget + 60_000))
+    if (!lease && command !== "tick")
+      throw new Error("Another coordinator holds the project lease; retry once it finishes")
 
-    if (command === "pause" || command === "resume" || command === "freeze") {
+    const context = { config, engine, driver, lease, profile }
+    if (
+      config.continuous?.delivery &&
+      (["pr", "close"].includes(command) ||
+        (command === "reconcile" && String(flags.get("--effect")).startsWith("lawyerrag:")))
+    )
+      throw new Error("Managed pull requests require the trusted deliver observation")
+    if (command === "tick") {
+      out(lease ? await tick(context, Boolean(flags.get("--apply"))) : { action: "coordinator-busy" })
+    } else if (command === "deliver") {
+      if (config.continuous?.delivery?.mode !== "reviewed-pr-merge" || config.projectKey !== "lawyerrag-continuous")
+        throw new Error("No reviewed PR delivery configuration")
+      const id = String(flags.get("--workflow") ?? "")
+      if (!/^[0-9a-f]{64}$/.test(id)) throw new Error("A full workflow ID is required")
+      const { deliver } = await import("../profiles/lawyerrag/t3-delivery.mjs")
+      out(
+        deliver({ ...context, assertNativeStopped }, id, {
+          apply: !!flags.get("--apply"),
+          connector: !!flags.get("--connector")
+        })
+      )
+    } else if (command === "pause" || command === "resume" || command === "freeze") {
       const mode = command === "pause" ? "paused" : command === "freeze" ? "frozen" : "running"
       engine.setControl(lease, mode, String(flags.get("--reason") ?? `Operator ${command}`))
       const activeTasks = driver.boardReport(config.projectKey).activeTasks
@@ -355,13 +417,36 @@ try {
             }
           : {})
       })
+    } else if (command === "revoke-verification") {
+      if (config.coordinator.publication !== "local") throw new Error("Revocation requires local-only handoff")
+      const workflowId = String(flags.get("--workflow") ?? "")
+      const revision = String(flags.get("--candidate") ?? "")
+      const receiptDigest = String(flags.get("--receipt-digest") ?? "")
+      const reason = String(flags.get("--reason") ?? "")
+      if (!workflowId || !revision || !receiptDigest || !reason.trim())
+        throw new Error("Supply --workflow, --candidate, --receipt-digest and --reason")
+      engine.revokeCommandVerification(lease, workflowId, revision, receiptDigest, reason)
+      out({ workflowId, revision, revoked: receiptDigest, phase: "verification" })
     } else if (command === "cancel") {
       const workflowId = String(flags.get("--workflow") ?? "")
       const reason = String(flags.get("--reason") ?? "")
       if (!workflowId || !reason) throw new Error("cancel requires --workflow and --reason")
+      if (config.coordinator.managedHandoff) {
+        const linked = engine.get(lease.projectId, workflowId).value.pullRequest
+        const pending = journal
+          .effects(lease.projectId)
+          .some(
+            (effect) =>
+              effect.id.startsWith("lawyerrag:" + workflowId + ":") &&
+              (effect.status === "prepared" || effect.status === "uncertain")
+          )
+        if (linked?.state === "open" || pending)
+          throw new Error("Observe the outstanding PR or delivery operation before cancelling")
+      }
       engine.cancel(lease, workflowId, reason)
       out({ workflowId, phase: "cancelled", reason })
     } else if (command === "propose") {
+      if (config.subscriptionQuota && flags.get("--auto-admit")) throw new Error("Independent planner required")
       const source = captureT3Source(repository)
       let proposal
       if (flags.get("--file")) {
@@ -399,6 +484,12 @@ try {
         ...(flags.get("--external-key") ? { externalKey: String(flags.get("--external-key")) } : {})
       })
       out({ workflowId: workflow.id, phase: workflow.phase, board: workflow.board, admitted: workflow.admitted })
+    } else if (command === "next" && config.subscriptionQuota) {
+      if (Number(flags.get("--max-parallel") ?? 1) !== 1) throw new Error("Subscription mode runs one worker at a time")
+      const capabilities = flags.get("--capabilities-file")
+        ? JSON.parse(readBounded(String(flags.get("--capabilities-file")), 2 * 1024 * 1024))
+        : undefined
+      out(await subscriptionPlan(context, capabilities, Boolean(flags.get("--skip-research"))))
     } else if (command === "next") {
       const content = readBounded(config.skillFile, 256 * 1024)
       const skill = { content, digest: createHash("sha256").update(content).digest("hex") }
@@ -419,6 +510,7 @@ try {
     } else if (command === "mark-sent") {
       const effectId = String(flags.get("--effect") ?? "")
       if (!effectId) throw new Error("mark-sent requires --effect")
+      if (config.subscriptionQuota) await assertSendAllowed(context, effectId)
       driver.markDispatchSent(lease, effectId)
       out({ effectId, status: "uncertain" })
     } else if (command === "confirm-dispatch") {

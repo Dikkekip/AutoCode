@@ -41,6 +41,10 @@ export interface T3Route {
   options: Record<string, string | boolean>
 }
 export interface T3CoordinatorConfig {
+  /** Local-only projects end at the verified handoff, without publication instructions. */
+  publication?: "local" | "pull-request"
+  /** A project adapter owns the PR writes and verifies remote observations. */
+  managedHandoff?: boolean
   governance?: { mode: GovernanceMode; artifactRoot: string; target: T3PromotionPolicy["target"] }
   governedSkills?: { artifactRoot: string }
   measuredCapabilities?: { artifactRoot: string; coderTiers?: boolean }
@@ -936,9 +940,17 @@ export class T3Coordinator {
     if (
       receipt.providerInstanceId !== route.providerInstanceId ||
       receipt.model !== route.model ||
-      !["queued", "running", "waiting", "completed", "failed", "cancelled", "interrupted"].includes(
-        String(receipt.status)
-      )
+      ![
+        "preparing",
+        "queued",
+        "starting",
+        "running",
+        "waiting",
+        "completed",
+        "failed",
+        "cancelled",
+        "interrupted"
+      ].includes(String(receipt.status))
     )
       throw new Error("T3 dispatch receipt identity or state mismatch")
     for (const [id, value] of Object.entries(route.options))

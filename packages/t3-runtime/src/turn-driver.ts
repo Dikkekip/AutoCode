@@ -153,21 +153,26 @@ export class T3TurnDriver {
       throw new Error("Research boundary must be explicit")
   }
 
-  /** Idempotently create one research workflow per configured research persona at this source revision. */
-  researchTick(lease: T3Lease, source: T3Source, skillDigest: string): T3Workflow[] {
+  researchId(projectId: string, sourceDigest: string, skillDigest: string, personaId: string): string {
+    const persona = this.engine.personas.get(personaId)!
+    return digest({
+      project: projectId,
+      source: sourceDigest,
+      persona: persona.digest,
+      goal: this.engine.policy.goal,
+      policy: this.engine.policyDigest,
+      skill: skillDigest
+    })
+  }
+
+  /** Create only the selected research assignment when a single-workflow gate is used. */
+  researchTick(lease: T3Lease, source: T3Source, skillDigest: string, workflowId?: string): T3Workflow[] {
     if (!/^[a-f0-9]{64}$/.test(skillDigest)) throw new Error("Research skill digest required")
     assertT3CurrentSource(source)
-    return this.engine.policy.rolePersonas.research.map((personaId) => {
-      const persona = this.engine.personas.get(personaId)!
-      const id = digest({
-        project: lease.projectId,
-        source: source.digest,
-        persona: persona.digest,
-        goal: this.engine.policy.goal,
-        policy: this.engine.policyDigest,
-        skill: skillDigest
-      })
-      return this.engine.startResearch(lease, id, personaId, source)
+    return this.engine.policy.rolePersonas.research.flatMap((personaId) => {
+      const id = this.researchId(lease.projectId, source.digest, skillDigest, personaId)
+      if (workflowId && id !== workflowId) return []
+      return [this.engine.startResearch(lease, id, personaId, source)]
     })
   }
 
@@ -185,6 +190,7 @@ export class T3TurnDriver {
       estimatedTokens?: number
       maxParallel?: number
       skipResearch?: boolean
+      workflowId?: string
     }
   ): T3TurnPlanResult {
     this.engine.journal.assertOwner(lease)
@@ -210,7 +216,7 @@ export class T3TurnDriver {
 
     if (!input.skipResearch) {
       if (this.config.researchBoundary === "accept-prompt-only") {
-        this.researchTick(lease, input.source, input.skill.digest)
+        this.researchTick(lease, input.source, input.skill.digest, input.workflowId)
       }
     }
 
@@ -218,6 +224,7 @@ export class T3TurnDriver {
       .list<T3Workflow>(lease.projectId, "workflow")
       .map((row) => row.value)
       .filter((item) => {
+        if (input.workflowId && item.id !== input.workflowId) return false
         if (item.policyDigest !== this.engine.policyDigest || !DISPATCHABLE_PHASES.has(item.phase)) return false
         if (item.phase === "research" && this.config.researchBoundary === "require-tool-allowlist") return false
         const last = item.assignments.at(-1)
@@ -302,7 +309,8 @@ export class T3TurnDriver {
       }
     }
 
-    let governance = this.engine.journal.read(lease.projectId, "dispatch-governance", assignmentId)?.value
+    const retained = this.engine.journal.read(lease.projectId, "dispatch-governance", assignmentId)
+    let governance = retained?.value
     if (!governance) {
       governance = {
         policy: this.engine.policy,
@@ -315,9 +323,6 @@ export class T3TurnDriver {
           proposal: value.proposal
         }))
       }
-      this.engine.journal.transaction(lease, () =>
-        this.engine.journal.write("dispatch-governance", assignmentId, governance, 0)
-      )
     }
 
     const prompt = renderT3PersonaPrompt({
@@ -373,7 +378,6 @@ export class T3TurnDriver {
       target: { providerInstanceId: route.providerInstanceId, model: route.model, options: route.options }
     }
     const effectId = `delegate:${assignmentId}`
-    const effect = this.engine.journal.reserveEffect(lease, effectId, "delegate_task", args)
     if (!pending) {
       this.engine.prepareAssignment(
         lease,
@@ -387,11 +391,20 @@ export class T3TurnDriver {
           providerInstanceId: route.providerInstanceId,
           revision
         },
-        estimatedTokens
+        estimatedTokens,
+        { effectId, tool: "delegate_task", arguments: args, ...(retained ? {} : { governance }) }
       )
     } else if (pending.promptDigest !== prompt.digest || pending.providerInstanceId !== route.providerInstanceId) {
       throw new Error("Prepared assignment configuration changed; reconcile before changing it")
     }
+    const effect = this.engine.journal.effect(effectId)
+    if (
+      !effect ||
+      effect.projectId !== lease.projectId ||
+      effect.tool !== "delegate_task" ||
+      digest(effect.arguments) !== digest(args)
+    )
+      throw new Error("Prepared assignment and retained dispatch differ")
     if (effect.status === "uncertain")
       throw new Error("Dispatch outcome uncertain; observe and reconcile the original request before further work")
     if (effect.status === "reconciled-absent")
@@ -923,6 +936,18 @@ export class T3TurnDriver {
       )
     }
     for (const item of board.readyForPullRequest) {
+      if (this.config.publication === "local") {
+        actions.push(
+          `Workflow ${item.workflowId} is ready locally at ${item.candidateRevision}. Retain it for the operator. No publication or deployment is authorized.`
+        )
+        continue
+      }
+      if (this.config.managedHandoff) {
+        actions.push(
+          `Workflow ${item.workflowId} uses the managed PR handoff. Use deliver only on a handoff request or its PR event. Do not push or record PR or closure evidence manually.`
+        )
+        continue
+      }
       if (!item.pullRequest) {
         actions.push(
           `Workflow ${item.workflowId} (${item.title}) is PR approved at ${item.candidateRevision.slice(0, 12)}: push branch, open PR, call link_pull_request + watch_pull_request, and record it with \`pr\`.`
@@ -960,9 +985,17 @@ export class T3TurnDriver {
     if (
       receipt.providerInstanceId !== route.providerInstanceId ||
       receipt.model !== route.model ||
-      !["queued", "running", "waiting", "completed", "failed", "cancelled", "interrupted"].includes(
-        String(receipt.status)
-      )
+      ![
+        "preparing",
+        "queued",
+        "starting",
+        "running",
+        "waiting",
+        "completed",
+        "failed",
+        "cancelled",
+        "interrupted"
+      ].includes(String(receipt.status))
     )
       throw new Error("T3 dispatch receipt identity or state mismatch")
     for (const [id, value] of Object.entries(route.options))
