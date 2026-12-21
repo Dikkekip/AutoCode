@@ -20,6 +20,7 @@ import {
   type T3Policy,
   type T3Proposal,
   T3Publication,
+  type T3PullRequest,
   type T3Role,
   T3WorkflowEngine
 } from "@autocode/t3-runtime"
@@ -34,7 +35,7 @@ afterEach(() => {
   for (const cleanup of cleanups.splice(0).reverse()) cleanup()
 })
 
-function fixture(overrides: Partial<T3Policy> = {}) {
+function fixture(overrides: Partial<T3Policy> = {}, commandMode = false) {
   const dir = mkdtempSync(join(tmpdir(), "autocode-t3-workflow-"))
   cleanups.push(() => rmSync(dir, { recursive: true, force: true }))
   const repository = join(dir, "repo")
@@ -76,7 +77,7 @@ function fixture(overrides: Partial<T3Policy> = {}) {
     rules: [{ id: "fixture", verifierPolicyDigest: "d".repeat(64) }],
     exemptions: []
   }
-  const engine = new T3WorkflowEngine(journal, policy, personas, Date.now, candidatePolicy)
+  const engine = new T3WorkflowEngine(journal, policy, personas, Date.now, commandMode ? undefined : candidatePolicy)
   let sequence = 0
   function completed(id: string, role: T3Role, personaId = policy.rolePersonas[role][0]!) {
     const workflow = engine.get(lease.projectId, id).value
@@ -164,6 +165,17 @@ function fixture(overrides: Partial<T3Policy> = {}) {
       receiptDigest: "e".repeat(64)
     })
   }
+  function acceptCandidate(id: string, revision: string) {
+    candidate(id, revision)
+    verify(id)
+    engine.recordReview(lease, id, completed(id, "review"), {
+      revision,
+      accepted: true,
+      findings: [],
+      criteria: [{ criterion: "Expected behavior is verified", passed: true, evidence: "fixture" }]
+    })
+    engine.releaseReady(lease, id, completed(id, "release"), revision)
+  }
   return {
     dir,
     repository,
@@ -180,7 +192,8 @@ function fixture(overrides: Partial<T3Policy> = {}) {
     proposal,
     admit,
     candidate,
-    verify
+    verify,
+    acceptCandidate
   }
 }
 
@@ -293,6 +306,53 @@ describe("T3 persona policy workflow", () => {
       phase: "no-op",
       reason: "Inspected source already meets the goal"
     })
+  })
+
+  it("revokes only an exact inactive local command receipt and requires new verification and review", () => {
+    const f = fixture({}, true)
+    f.admit("one")
+    f.candidate("one")
+    const revision = "b".repeat(40)
+    const receipt = "e".repeat(64)
+    const verify = () =>
+      f.engine.recordVerification(f.lease, "one", f.completed("one", "verification"), {
+        revision,
+        treeDigest: "c".repeat(64),
+        passed: true,
+        isolation: "exported-command",
+        policyDigest: "d".repeat(64),
+        receiptDigest: receipt
+      })
+    verify()
+    const revoke = (sha = revision, hash = receipt) =>
+      f.engine.revokeCommandVerification(f.lease, "one", sha, hash, "Invalid runner")
+    expect(() => revoke()).toThrow("Pause")
+    const review = f.completed("one", "review")
+    f.engine.setControl(f.lease, "paused", "investigate")
+    expect(() => revoke()).toThrow("Reconcile")
+    f.engine.recordReview(f.lease, "one", review, {
+      revision,
+      accepted: true,
+      findings: [],
+      criteria: [{ criterion: "Expected behavior is verified", passed: true, evidence: "Fixture assertion" }]
+    })
+    expect(() => revoke("a".repeat(40))).toThrow("Exact unpublished")
+    expect(() => revoke(revision, "0".repeat(64))).toThrow("Exact unpublished")
+    const before = f.engine.get("fixture", "one").value
+    revoke()
+    expect(f.engine.get("fixture", "one").value).toMatchObject({
+      phase: "verification",
+      candidate: before.candidate,
+      assignments: before.assignments,
+      verification: null,
+      review: null,
+      repairs: 0
+    })
+    expect(() => revoke()).toThrow("Exact unpublished")
+    f.engine.setControl(f.lease, "running", "recheck")
+    verify()
+    expect(f.engine.get("fixture", "one").value.phase).toBe("review")
+    expect(() => f.completed("one", "release")).toThrow("not dispatchable")
   })
 
   it("requires high-risk design, protected verification, independent review and closure before Done", () => {
@@ -534,18 +594,166 @@ describe("T3 persona policy workflow", () => {
   })
 })
 
+describe("T3 pull request repair", () => {
+  function closedPr(number = 1): T3PullRequest {
+    return {
+      number,
+      url: `https://example.invalid/pull/${number}`,
+      branch: `fix-${number}`,
+      headSha: digest(number).slice(0, 40),
+      state: "closed",
+      linkedAt: 123
+    }
+  }
+
+  function link(f: ReturnType<typeof fixture>, pr: T3PullRequest) {
+    f.acceptCandidate("one", pr.headSha)
+    return f.engine.recordPullRequest(f.lease, "one", { ...pr, state: "open" })
+  }
+
+  it("archives only linked PR fields and grants a new repair budget without reusing attempts", () => {
+    const f = fixture()
+    f.admit("one")
+    f.candidate("one")
+    f.verify("one", false)
+    const pr = closedPr()
+    const ready = link(f, pr)
+    expect(ready).toMatchObject({ phase: "ready", repairs: 1 })
+    const closed = { ...pr, linkedAt: 999, extra: "omit", ciStatus: "failed" as const, reviewDecision: "APPROVED" }
+    const reason = "x".repeat(4000)
+    const reopened = f.engine.reopenForPullRequestRepair(f.lease, "one", {
+      closedPullRequest: closed,
+      reason: " ".repeat(4100) + reason + "truncated "
+    })
+    expect(reopened).toMatchObject({
+      phase: "implementation",
+      board: "To Do",
+      admitted: true,
+      candidate: null,
+      authorization: null,
+      designApproved: false,
+      repairFrom: { candidate: ready.candidate, verification: ready.verification, review: ready.review },
+      pullRequest: null,
+      verification: null,
+      review: null,
+      prRepairCount: 1,
+      repairs: 2,
+      prRepairBaseRepairs: 2,
+      reason
+    })
+    expect(reopened.previousPullRequests).toStrictEqual([{ ...pr, ciStatus: "failed", reviewDecision: "APPROVED" }])
+    expect(f.engine.get("fixture", "one").value).toEqual(reopened)
+    const events = f.journal.db.prepare("SELECT subject,data FROM events WHERE kind='t3.workflow.pr-repair'").all()
+    expect(events).toHaveLength(1)
+    expect(events[0]!.subject).toBe("one")
+    expect(JSON.parse(String(events[0]!.data))).toEqual({
+      previousPr: pr.number,
+      headSha: pr.headSha,
+      prRepairCount: 1,
+      reason
+    })
+    f.candidate("one")
+    const next = f.engine.get("fixture", "one").value
+    expect(next.assignments.filter((a) => a.role === "implementation").at(-1)?.revision).toBe(next.source.revision)
+    expect(next.authorization?.envelope.attempt).toBe(3)
+    f.verify("one", false)
+    expect(f.engine.get("fixture", "one").value).toMatchObject({ repairs: 3, phase: "implementation" })
+    f.candidate("one")
+    f.verify("one", false)
+    expect(f.engine.get("fixture", "one").value).toMatchObject({ repairs: 4, phase: "rejected" })
+  })
+
+  it("enforces configured and default caps across successive accepted candidates", () => {
+    const f = fixture()
+    f.admit("one")
+    const reopen = (closedPullRequest: T3PullRequest, maxPrRepairs?: number) =>
+      f.engine.reopenForPullRequestRepair(f.lease, "one", { closedPullRequest, maxPrRepairs, reason: "Failed CI" })
+    const first = closedPr()
+    link(f, first)
+    for (const limit of [-1, 0.5, Number.MAX_SAFE_INTEGER + 1])
+      expect(() => reopen(first, limit)).toThrow("Invalid PR repair limit")
+    expect(() => reopen(first, 0)).toThrow("PR repair limit reached")
+    reopen(first)
+    const second = closedPr(2)
+    link(f, second)
+    expect(() => reopen(second, 1)).toThrow("PR repair limit reached")
+    expect(reopen(second)).toMatchObject({
+      previousPullRequests: [first, second],
+      prRepairCount: 2,
+      reason: "Failed CI"
+    })
+    const third = closedPr(3)
+    const before = link(f, third)
+    expect(() => reopen(third)).toThrow("PR repair limit reached")
+    expect(f.engine.get("fixture", "one").value).toEqual(before)
+  })
+
+  it("requires a ready workflow, a reason and exact closure metadata for the recorded PR", () => {
+    const f = fixture()
+    f.admit("one")
+    const pr = closedPr()
+    const reopen = (patch: Partial<T3PullRequest> = {}, reason = "Failed CI") =>
+      f.engine.reopenForPullRequestRepair(f.lease, "one", { closedPullRequest: { ...pr, ...patch }, reason })
+    expect(() => reopen()).toThrow("admitted ready workflow")
+    f.acceptCandidate("one", pr.headSha)
+    expect(() => reopen()).toThrow("matching closed pull request")
+    const before = f.engine.recordPullRequest(f.lease, "one", { ...pr, state: "open" })
+    expect(() => reopen({}, "  ")).toThrow("PR repair reason required")
+    for (const patch of [
+      { number: 2 },
+      { url: closedPr(2).url },
+      { branch: "other" },
+      { headSha: closedPr(2).headSha },
+      { state: "open" },
+      { state: "merged" }
+    ] as const)
+      expect(() => reopen(patch)).toThrow("matching closed pull request")
+    for (const mode of ["paused", "frozen"] as const) {
+      f.engine.setControl(f.lease, mode, "hold")
+      expect(() => reopen()).toThrow("paused or frozen")
+    }
+    expect(f.engine.get("fixture", "one").value).toEqual(before)
+    f.engine.setControl(f.lease, "running", "resume")
+    f.engine.recordPullRequest(f.lease, "one", { ...pr, state: "merged" })
+    expect(() => reopen()).toThrow("matching closed pull request")
+  })
+
+  it("rejects reopening at the workflow deadline", () => {
+    const f = fixture()
+    f.admit("one")
+    const pr = closedPr()
+    link(f, pr)
+    f.engine.policy.deadline = Date.now()
+    expect(() => f.engine.reopenForPullRequestRepair(f.lease, "one", { closedPullRequest: pr, reason: "CI" })).toThrow(
+      "time budget exhausted"
+    )
+  })
+
+  it("blocks unadmitted workflows and prepared, running or unapplied assignments", () => {
+    const f = fixture()
+    f.admit("one")
+    const pr = closedPr()
+    const ready = link(f, pr)
+    const reopen = () => f.engine.reopenForPullRequestRepair(f.lease, "one", { closedPullRequest: pr, reason: "CI" })
+    const write = (item: typeof ready) =>
+      f.journal.transaction(f.lease, () =>
+        f.journal.write("workflow", "one", item, f.engine.get("fixture", "one").version)
+      )
+    write({ ...ready, admitted: false })
+    expect(reopen).toThrow("admitted ready workflow")
+    for (const status of ["prepared", "running", "completed"] as const) {
+      const item = structuredClone(ready)
+      Object.assign(item.assignments[0]!, { status, resultApplied: false })
+      write(item)
+      expect(reopen).toThrow("Reconcile active work")
+    }
+  })
+})
+
 describe("publication reservations in ordinary lifecycle", () => {
   function ready(f: ReturnType<typeof fixture>) {
     f.admit("one")
-    f.candidate("one")
-    f.verify("one")
-    f.engine.recordReview(f.lease, "one", f.completed("one", "review"), {
-      revision: "b".repeat(40),
-      accepted: true,
-      findings: [],
-      criteria: [{ criterion: "Expected behavior is verified", passed: true, evidence: "fixture" }]
-    })
-    f.engine.releaseReady(f.lease, "one", f.completed("one", "release"), "b".repeat(40))
+    f.acceptCandidate("one", "b".repeat(40))
     const w = f.engine.get("fixture", "one").value
     const base = {
       projectId: "fixture",
@@ -571,6 +779,18 @@ describe("publication reservations in ordinary lifecycle", () => {
   it("blocks cancellation, closure and invalidation until sends are disabled and all operations settled", () => {
     const f = fixture(),
       { publication, plan } = ready(f)
+    const pr = {
+      number: 1,
+      url: "https://example.invalid/pull/1",
+      branch: "test",
+      headSha: "b".repeat(40),
+      state: "closed" as const,
+      linkedAt: 123
+    }
+    f.engine.recordPullRequest(f.lease, "one", pr)
+    expect(() =>
+      f.engine.reopenForPullRequestRepair(f.lease, "one", { closedPullRequest: pr, reason: "Failed checks" })
+    ).toThrow("Unsettled publication")
     expect(() => f.engine.cancel(f.lease, "one", "cancel")).toThrow("Unsettled publication")
     expect(() => f.engine.invalidateHead(f.lease, "one", "f".repeat(40))).toThrow("Unsettled publication")
     expect(() =>

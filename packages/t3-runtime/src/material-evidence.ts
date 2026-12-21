@@ -33,7 +33,11 @@ export function deriveT3MaterialEvidence(
     throw new Error("Material evidence captured inventory mismatch")
   const scopes = [...new Set(scope.map(sourcePath))].sort()
   const selected = source.files
-    .filter((f) => projectInputs.includes(f.path) || scopes.some((s) => f.path === s || f.path.startsWith(`${s}/`)))
+    .filter(
+      (f) =>
+        (projectInputs.includes(f.path) && ["100644", "100755"].includes(f.mode)) ||
+        scopes.some((s) => f.path === s || f.path.startsWith(`${s}/`))
+    )
     .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
   if (selected.length > 2048) throw new Error("Material evidence inventory exceeds bound")
   let total = 0

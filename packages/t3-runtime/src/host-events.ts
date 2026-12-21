@@ -27,7 +27,7 @@ export interface T3ReportedHostWait {
 export type T3HostWakeDecision = "import" | "duplicate" | "ignore_non_terminal"
 
 function identifier(value: string): string {
-  if (typeof value !== "string" || !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$/.test(value))
+  if (typeof value !== "string" || !/^[A-Za-z0-9][A-Za-z0-9_.:%-]{0,511}$/.test(value))
     throw new Error("Bounded host identifier required")
   return value
 }

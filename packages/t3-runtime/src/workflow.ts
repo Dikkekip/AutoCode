@@ -79,6 +79,7 @@ export interface T3Candidate {
 export interface T3VerificationCommandEvidence {
   name: string
   argv: string[]
+  completionConfirmed?: boolean
   exitCode: number
   durationMs: number
   timedOut: boolean
@@ -180,6 +181,10 @@ export interface T3Workflow {
     review: (T3Review & { taskId: string }) | null
   } | null
   pullRequest?: T3PullRequest | null
+  previousPullRequests?: T3PullRequest[]
+  prRepairCount?: number
+  /** Attempt offset for the ordinary repair budget after the most recent PR closure. */
+  prRepairBaseRepairs?: number
   intake?: T3WorkflowIntake
   invalidAttempts?: number
 }
@@ -222,6 +227,11 @@ function overlap(a: string, b: string): boolean {
 }
 function terminal(phase: T3Phase): boolean {
   return ["published", "done", "no-op", "rejected", "cancelled"].includes(phase)
+}
+function hasPendingAssignment(item: T3Workflow): boolean {
+  return item.assignments.some(
+    (a) => a.status === "prepared" || a.status === "running" || (a.status === "completed" && !a.resultApplied)
+  )
 }
 const board: Record<T3Phase, T3Board> = {
   research: "To Research",
@@ -1007,8 +1017,12 @@ export class T3WorkflowEngine {
       if (evidence.passed) this.move(item, "review")
       else {
         const failedCommands = (evidence.commands ?? [])
-          .filter((cmd) => cmd.exitCode !== 0 || cmd.timedOut)
-          .map((cmd) => `${cmd.name} (exit ${cmd.exitCode}${cmd.timedOut ? ", timed out" : ""})`)
+          .filter((cmd) => cmd.exitCode !== 0 || cmd.timedOut || cmd.completionConfirmed === false)
+          .map((cmd) =>
+            cmd.completionConfirmed === false && cmd.exitCode === 0
+              ? `${cmd.name} (missing execution confirmation)`
+              : `${cmd.name} (exit ${cmd.exitCode}${cmd.timedOut ? ", timed out" : ""})`
+          )
           .join(", ")
         this.repair(
           item,
@@ -1089,6 +1103,31 @@ export class T3WorkflowEngine {
     })
   }
 
+  /** Revoke suspect local command evidence without altering the candidate or prior receipts. */
+  revokeCommandVerification(lease: T3Lease, id: string, revision: string, receiptDigest: string, reason: string): void {
+    this.change(lease, id, (item) => {
+      nonempty(reason, "Revocation reason")
+      if (this.control(lease.projectId).mode !== "paused") throw new Error("Pause before revoking verification")
+      if (
+        this.candidatePolicy ||
+        !["review", "release", "ready"].includes(item.phase) ||
+        item.publication ||
+        item.candidate?.revision !== revision ||
+        item.verification?.isolation !== "exported-command" ||
+        !item.verification.passed ||
+        item.verification.revision !== revision ||
+        item.verification.receiptDigest !== receiptDigest
+      )
+        throw new Error("Exact unpublished command verification receipt required")
+      if (hasPendingAssignment(item)) throw new Error("Reconcile active work before revoking verification")
+      this.journal.event("t3.workflow.verification-revoked", id, { revision, receiptDigest, reason })
+      item.reason = reason
+      item.verification = null
+      item.review = null
+      this.move(item, "verification")
+    })
+  }
+
   /** An observed head change revokes checks and acceptance; never silently reuse them on new source. */
   invalidateHead(lease: T3Lease, id: string, observedHead: string): void {
     hex(observedHead, "observed head", "40,64")
@@ -1135,6 +1174,9 @@ export class T3WorkflowEngine {
       hex(receipt.mergedRevision, "merged revision", "40,64")
       nonempty(receipt.evidence, "Merge/closure observation")
       item.mergedRevision = receipt.mergedRevision
+      if (item.pullRequest) {
+        item.pullRequest = { ...item.pullRequest, state: "merged" }
+      }
       this.journal.event("t3.workflow.closed", id, receipt)
       this.move(item, "done")
     })
@@ -1366,6 +1408,61 @@ export class T3WorkflowEngine {
     })
   }
 
+  reopenForPullRequestRepair(
+    lease: T3Lease,
+    id: string,
+    input: { reason: string; maxPrRepairs?: number; closedPullRequest: T3PullRequest }
+  ): T3Workflow {
+    return this.change(lease, id, (item) => {
+      this.assertRunning(lease)
+      nonempty(input.reason, "PR repair reason")
+      const boundedReason = input.reason.trim().slice(0, 4000)
+      if (item.phase !== "ready" || item.admitted !== true)
+        throw new Error("PR repair requires an admitted ready workflow")
+      const pr = input.closedPullRequest
+      if (
+        !item.pullRequest ||
+        item.pullRequest.state === "merged" ||
+        pr?.state !== "closed" ||
+        item.pullRequest.branch !== pr.branch ||
+        item.pullRequest.number !== pr.number ||
+        item.pullRequest.url !== pr.url ||
+        item.pullRequest.headSha !== pr.headSha
+      )
+        throw new Error("PR repair requires a matching closed pull request")
+      if (hasPendingAssignment(item)) throw new Error("Reconcile active work before PR repair")
+      const count = item.prRepairCount ?? 0
+      const limit = input.maxPrRepairs ?? 2
+      if (!Number.isSafeInteger(limit) || limit < 0) throw new Error("Invalid PR repair limit")
+      if (count >= limit) throw new Error("PR repair limit reached")
+
+      const { url, number, branch, headSha, linkedAt } = item.pullRequest
+      if (!Number.isSafeInteger(linkedAt) || linkedAt < 0) throw new Error("Invalid PR link timestamp")
+      const archived: T3PullRequest = { url, number, branch, headSha, state: "closed", linkedAt }
+      const ciStatus = [pr.ciStatus, item.pullRequest.ciStatus].find(
+        (status) => status === "pending" || status === "passed" || status === "failed"
+      )
+      const decision = [pr.reviewDecision, item.pullRequest.reviewDecision].find(
+        (value) => typeof value === "string" && value.trim().length > 0
+      )
+      if (ciStatus) archived.ciStatus = ciStatus
+      if (decision) archived.reviewDecision = decision
+      item.previousPullRequests ??= []
+      item.previousPullRequests.push(archived)
+      item.pullRequest = null
+      item.prRepairCount = count + 1
+      this.resetForRepair(item, boundedReason)
+      item.prRepairBaseRepairs = item.repairs
+      this.journal.event("t3.workflow.pr-repair", id, {
+        previousPr: pr.number,
+        headSha: pr.headSha,
+        prRepairCount: item.prRepairCount,
+        reason: item.reason
+      })
+      this.move(item, "implementation")
+    })
+  }
+
   cancel(lease: T3Lease, id: string, reason: string): void {
     this.change(lease, id, (item) => {
       nonempty(reason, "Cancellation reason")
@@ -1444,7 +1541,7 @@ export class T3WorkflowEngine {
     item.board = board[phase]
   }
 
-  private repair(item: T3Workflow, reason: string): void {
+  private resetForRepair(item: T3Workflow, reason: string): void {
     item.reason = reason
     item.repairFrom = { candidate: item.candidate, verification: item.verification, review: item.review }
     item.authorization = null
@@ -1453,7 +1550,12 @@ export class T3WorkflowEngine {
     item.verification = null
     item.review = null
     item.repairs++
-    this.move(item, item.repairs > this.policy.maxRepairs ? "rejected" : "implementation")
+  }
+
+  private repair(item: T3Workflow, reason: string): void {
+    this.resetForRepair(item, reason)
+    const repairs = item.repairs - (item.prRepairBaseRepairs ?? 0)
+    this.move(item, repairs > this.policy.maxRepairs ? "rejected" : "implementation")
   }
 
   private researchReadSet(projectId: string): string {

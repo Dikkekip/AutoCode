@@ -154,7 +154,14 @@ export function initT3Project(options: T3InitOptions): T3InitResult {
   const profile = loadProjectProfile("minimal-repo")
   if (!profile.personas) profile.personas = []
   const personas = profile.personas
-  for (const id of ["planner", "minimal-runtime-engineer", "qa-engineer", "code-reviewer", "release-manager"]) {
+  for (const id of [
+    "planner",
+    "cto-system-architect",
+    "minimal-runtime-engineer",
+    "qa-engineer",
+    "code-reviewer",
+    "release-manager"
+  ]) {
     const existing = personas.find((persona) => persona.id === id)
     if (existing) existing.requiredReading = stack.suggestedReading
     else personas.push({ id, requiredReading: stack.suggestedReading })
@@ -480,6 +487,8 @@ function describeVerifier(verifier: T3AnyVerifierPolicy | undefined, requiresPro
       if (
         typeof step?.name !== "string" ||
         !step.name.trim() ||
+        (step.requireCompletionMarker !== undefined && typeof step.requireCompletionMarker !== "boolean") ||
+        (step.requireCompletionMarker && !/^[a-zA-Z0-9_.-]+$/.test(step.name)) ||
         !Array.isArray(step.argv) ||
         !step.argv.length ||
         step.argv.some((arg) => typeof arg !== "string" || !arg || arg.includes("\0"))

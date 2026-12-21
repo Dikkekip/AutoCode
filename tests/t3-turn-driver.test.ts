@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process"
 import { createHash } from "node:crypto"
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import {
   captureT3Source,
@@ -16,6 +16,7 @@ import {
   validateWorkerEnvelope
 } from "@autocode/t3-runtime"
 import { afterEach, describe, expect, it } from "vitest"
+import { deriveT3MaterialEvidence } from "../packages/t3-runtime/src/material-evidence.js"
 
 const cleanups: Array<() => void> = []
 afterEach(() => {
@@ -520,7 +521,12 @@ describe("T3TurnDriver end-to-end autonomous coding framework", () => {
       status: "running",
       options: []
     })
-    const relDone = await driver.completeTurn(lease, {
+    const managedDriver = new T3TurnDriver(engine, {
+      ...driver.config,
+      publication: "pull-request",
+      managedHandoff: true
+    })
+    const relDone = await managedDriver.completeTurn(lease, {
       workflowId: wfId,
       assignmentId: rel.assignmentId,
       wakeId: "wake-rel-1",
@@ -540,6 +546,8 @@ describe("T3TurnDriver end-to-end autonomous coding framework", () => {
     })
     expect(relDone.phase).toBe("ready")
     expect(relDone.board).toBe("PR approved")
+    expect(relDone.nextActions.join(" ")).toContain("managed PR handoff")
+    expect(relDone.nextActions.join(" ")).not.toContain("push branch")
 
     const withPr = engine.recordPullRequest(lease, wfId, {
       url: "https://github.com/example/sample-app/pull/7",
@@ -561,6 +569,7 @@ describe("T3TurnDriver end-to-end autonomous coding framework", () => {
     const finalWf = engine.get("sample-app", wfId).value
     expect(finalWf.phase).toBe("done")
     expect(finalWf.board).toBe("Done")
+    expect(finalWf.pullRequest?.state).toBe("merged")
 
     // Verify collectT3DiffContext helper directly too
     const diffCtx = collectT3DiffContext(source, finalWf.candidate!)
@@ -862,5 +871,89 @@ describe("T3TurnDriver end-to-end autonomous coding framework", () => {
     expect(existsSync(sentinel)).toBe(false)
     expect(journal.effect(`verify:${ver.assignmentId}`)).toBeNull()
     expect(engine.get(lease.projectId, wfId).value.invalidAttempts).toBe(0)
+  })
+
+  it("accepts real T3 percent-encoded taskId and starting/preparing dispatch statuses through CLI and driver", () => {
+    const repo = createSampleRepo()
+    const { init, config, driver, lease, skill } = createDriverFixture(repo)
+    const source = captureT3Source(repo)
+    const plan = driver.planTurn(lease, { source, skill, maxParallel: 2 })
+    expect(plan.dispatches).toHaveLength(2)
+
+    const [first, second] = plan.dispatches
+    const encodedTaskId = `node:delegated-task:command%3Amcp%3Aada5cd9a-5d7d-4408-9412-36a17357451a%3Adelegate-task%3A${first!.assignmentId}`
+    const confirmed = driver.confirmDispatch(lease, first!.workflowId, first!.assignmentId, {
+      taskId: encodedTaskId,
+      providerInstanceId: first!.providerInstanceId,
+      model: first!.model,
+      status: "starting",
+      workState: "working",
+      options: []
+    })
+    expect(confirmed.taskId).toBe(encodedTaskId)
+
+    // Release lease so the CLI subprocess can exercise readTaskReceipt + confirm-dispatch with status "preparing".
+    driver.engine.journal.release(lease)
+    const cliTaskId = `node:delegated-task:command%3Amcp%3Aada5cd9a-5d7d-4408-9412-36a17357451a%3Adelegate-task%3A${second!.assignmentId}`
+    const cliOut = execFileSync(
+      process.execPath,
+      [
+        join(process.cwd(), "scripts/autocode-t3.mjs"),
+        "confirm-dispatch",
+        "--config",
+        init.configPath,
+        "--workflow",
+        second!.workflowId,
+        "--assignment",
+        second!.assignmentId,
+        "--receipt-json",
+        JSON.stringify({
+          taskId: cliTaskId,
+          providerInstanceId: second!.providerInstanceId,
+          model: second!.model,
+          status: "preparing",
+          workState: "working",
+          options: []
+        })
+      ],
+      { encoding: "utf8" }
+    )
+    expect(JSON.parse(cliOut).taskId).toBe(cliTaskId)
+    expect(config.projectKey).toBe("sample-app")
+  })
+
+  it("ignores symlinked ambient projectInputs like AGENTS.md when deriving material evidence", () => {
+    const repo = createSampleRepo()
+    writeFileSync(join(repo, "SHARED_RULES.md"), "Follow rules.\n")
+    symlinkSync("SHARED_RULES.md", join(repo, "AGENTS.md"))
+    git(repo, ["add", "SHARED_RULES.md", "AGENTS.md"])
+    git(repo, ["commit", "-m", "Add symlinked AGENTS.md"])
+
+    const { engine, lease, config } = createDriverFixture(repo)
+    const source = captureT3Source(repo)
+    const evidence = deriveT3MaterialEvidence(source, engine.policyDigest, ["math.mjs"])
+    expect(evidence.files.map((f) => f.path)).toEqual(["math.mjs", "package.json"])
+    expect(() => deriveT3MaterialEvidence(source, engine.policyDigest, ["AGENTS.md"])).toThrow(
+      "Material evidence requires captured regular files"
+    )
+    const wf = engine.intakeProposal(
+      lease,
+      digest({ task: "symlink-agents" }),
+      {
+        title: "Fix add",
+        problem: "add subtracts instead of adding",
+        goal: config.policy.goal,
+        lane: "app-core",
+        scope: ["math.mjs"],
+        inspectedPaths: ["math.mjs"],
+        acceptance: ["add(2, 3) returns 5"],
+        dependencies: [],
+        risk: "low",
+        estimatedTokens: 1000
+      },
+      source,
+      { autoAdmit: true }
+    )
+    expect(wf.phase).toBe("implementation")
   })
 })

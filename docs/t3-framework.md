@@ -22,6 +22,133 @@ the workflow engine. The Cycle 3 host event and recovery APIs have local
 coverage. Actual-input wake handling, host adoption and independent release
 qualification still require retained evidence.
 
+## Subscription-aware operation
+
+An existing dispatcher can invoke `node scripts/autocode-t3.mjs tick --config /abs/private/config.json --apply`.
+Omit `--apply` for a preflight that never fetches, changes provider or sends a message.
+It uses an existing top-level T3 coordinator on a dedicated clean `t3/` branch.
+Only the coordinator invokes `delegate_task`. T3 supplies child worktrees and completion events.
+The dispatcher exits after each check. It never creates a timer, launches a thread or polls children.
+
+Keep both configuration blocks in the private project file and keep per-role routing explicit.
+Use the authenticated ChatGPT account ID digest, the explicitly allowed model identifiers from the
+T3 catalogue and absolute CLI paths on the host. The following values illustrate the shape.
+
+```json
+{
+  "subscriptionQuota": {
+    "codexBin": "/absolute/bin/codex",
+    "agyBin": "/absolute/bin/agy",
+    "codexAccountSha256": "<64 lowercase hex characters>",
+    "models": { "codex": "gpt-example", "antigravity": "gemini-example" },
+    "reservePercent": 10
+  },
+  "continuous": {
+    "t3Bin": "/absolute/bin/t3",
+    "branch": "t3/dedicated",
+    "operatorFile": "/abs/private/OPERATOR.md",
+    "operatorSha256": "<SHA-256 of the exact coordinator message>",
+    "dailyDispatchLimit": 72,
+    "refreshMain": true,
+    "originSha256": "<SHA-256 of the trimmed origin URL>"
+  }
+}
+```
+
+Set `coordinator.publication` to `local` for local handoff. The coordinator message must describe
+its authority and include the project command paths, mark-before-send, receipt capture, terminal
+import and stop conditions. When replacing native operation, also configure
+`continuous.nativeHandoff` with `binary`, `boardId`, `revision` and `freezeRevision` from the
+paused board. The native control revisions, absence of active work and available resources must
+remain verifiable. Never copy authorization or a journal from a previous pilot.
+
+* `quota` reads ordinary five-hour and weekly windows from Codex app-server and the Gemini
+  group of the Antigravity CLI usage command. It does not submit inference prompts, buy
+  credits, reset limits or use API keys. Both windows must exceed the reserve. Unknown,
+  expired or malformed readings disable the affected provider until a fresh successful check.
+  A reserve applies at admission. It cannot interrupt an in-flight request at an exact balance.
+* `status` shows quota, current assignments and local candidates with exact commit, verification
+  and review state, the daily dispatch count, and the local handoff limit. `board` inspects
+  the journal without any provider calls.
+* `next` checks quota again under the project lease. It permits one worker, respects the
+  daily UTC dispatch limit and selects from the two configured subscriptions. A depleted
+  coordinator yields so it can be switched when idle. Prepared requests retain their original
+  identity and target. Run `mark-sent` immediately before dispatch and use the exact arguments.
+* `pause`, `freeze` and `resume` control intake. Handle any freeze cancellation instructions
+  through T3. Uncertain sends, active or unapplied assignments, questions, operator holds,
+  changed sources and full review queues block more work. If a coordinator wake loses
+  its acknowledgement, a later check can confirm one exact, uniquely tagged user message
+  in the owning T3 thread. Missing or ambiguous evidence preserves the hold. Child sends
+  require their own host receipts. Never blindly repeat a send.
+* T3 can mark a thread `settled` when a run completes. The coordinator still needs
+  future wakes for new work. An idle or completed coordinator remains eligible only
+  with no active run or pending requests, matching ownership, checkout and provider
+  settings, and no archive or snooze. The usual quota and control checks still apply.
+* Discovery runs once per source, goal, policy, skill and research persona. Delivery has
+  priority. Only idle discovery may fast-forward the owned branch from its pinned upstream.
+  A no-op or planner defer does not cause an immediate repeat. Verified local candidates stay
+  in `ready` until an authorized handoff. A local test receipt does not establish merge or release.
+
+### Reviewed PR delivery
+
+For an explicitly authorized project, the optional managed handoff connects a reviewed
+candidate to a GitHub pull request. The project adapter lives under `profiles/<project>/`.
+Set `coordinator.publication` to `pull-request` and `coordinator.managedHandoff` to true
+only with an installed adapter, matching promotion policy and a pinned operator prompt.
+The existing quota-aware dispatcher picks the oldest eligible unopened candidate when
+there is capacity. Local-only projects keep their current behavior.
+
+1. Preview with `deliver --config ABS --workflow ID`. The adapter checks the source,
+   committed tree, verification receipt, independent review, and readiness decision.
+2. On a handoff wake, the designated coordinator uses the same command with `--apply`.
+   This tests the change on current main, creates a new branch at the reviewed commit
+   and opens one PR. Link it immediately in T3 and watch until merged. The timer never
+   polls the PR. The next change waits for this one to merge or close.
+3. On a PR event, repeat the guarded command for the same workflow. The adapter requires
+   successful checks on that head from the expected workflow, any required approvals,
+   resolved reviews, and a clean merge state. It rechecks the base and patch before
+   squash merging. Only a matching, closed GitHub PR and observed commit on main can
+   advance the workflow to `done`. Closing without merge never reopens a PR.
+4. Every write has a durable intent. For a host with a GitHub connector, `--apply
+   --connector` reserves the create or merge operation and returns the connector inputs.
+   Use those arguments once. Repeat the command to observe the result from GitHub.
+   A lost reply without a matching observation blocks further sends. Do not manufacture
+   a receipt, repeat an uncertain operation, or remove the journal to clear a hold.
+
+The operator can inspect `status` for the current PR and next workflow. A changed
+workflow definition, newly enabled deployment path, unexpected remote, stale approval,
+or mismatch between tested and observed sources requires investigation.
+
+### Automated PR repair
+
+Set `continuous.delivery.autoRepairPrFeedback` to `true` to let direct `deliver --apply`
+comment on and close a PR for named failed checks or unresolved bot-only review
+threads. The bot review path requires complete review data with no pending review
+requests or change requests. Connector mode leaves these holds for the operator.
+`continuous.delivery.maxPrRepairs` caps closures per workflow (default 2, zero disables
+them). At the cap the PR stays open on hold.
+
+The workflow archives the closed PR and returns to implementation at the original
+source revision. Each replacement requires fresh verification, review and readiness.
+Attempt numbers keep increasing, and each replacement gets its own ordinary repair
+budget. A lost close response can be reconciled against the same closed, unmerged
+PR and reviewed head. An unrelated closure never starts repair.
+
+### LawyerRAG autorelease
+
+PR-only delivery requires `continuous.delivery.release`, `continuous.delivery.deploy`
+and the profile's `promotionPolicy.autoRelease` all set to `false`. Autorelease requires
+all three set to `true` and a valid `continuous.delivery.releaseAdapter` for the
+LawyerRAG K3s target. Partial configurations block delivery.
+
+After merge, use `node scripts/autocode-t3.mjs release --config ABS [--apply]` for
+`lawyerrag-continuous`. Without `--apply`, the runner compares the live revision with
+`origin/main` and reports the proposed action. With `--apply`, the separate release
+step stages the target, deploys it and verifies the live result. It takes short
+journal leases for state changes so adapter processes do not hold the coordinator
+lease. Inspect `status` under `delivery.releaseState` for progress or a deferral
+reason such as `insufficient-storage`.
+
 ## Quickstart
 
 ```bash
@@ -65,6 +192,20 @@ The verifier generated by `init` runs configured host commands and records
 the protected Docker verifier with an immutable image ID, a baked-in
 `/opt/autocode/verifier/` executable and the reviewed coverage policy. The CLI
 rejects the command verifier for protected projects before importing completion.
+
+For trusted command launchers, set `requireCompletionMarker` to `true` on each step.
+The launcher receives `AUTOCODE_BASE_SHA` and `AUTOCODE_CANDIDATE_SHA` from the host.
+After a successful run, it must emit a final stdout line of the form
+`AUTOCODE_VERIFIED <base-sha> <candidate-sha> <step-name>`. A silent zero exit or
+a mismatch fails verification. The marker catches skipped entry points and accidental
+misconfiguration. It cannot authenticate untrusted output or provide protected isolation.
+
+To withdraw defective local command evidence, pause intake and reconcile any live tasks.
+Use `revoke-verification --config ABS --workflow ID --candidate SHA --receipt-digest SHA256 --reason TEXT`
+with the currently accepted receipt. This invalidates its review and readiness, retains prior
+receipts and the exact candidate, and requires new verification, independent review and
+readiness after resume. Protected projects, published work and pending publication
+reservations cannot use this recovery path.
 
 ## Offline inspection
 
