@@ -71,7 +71,9 @@ export function validateReleaseAdapter(adapter) {
 }
 
 function withShortLease(journal, projectKey, fn) {
-  const lease = journal.acquire(projectKey, SHORT_LEASE_MS)
+  // A status write or coordinator wake can briefly own the same journal.
+  // Retain the expected release version across this wait.
+  const lease = journal.acquireWithin(projectKey, SHORT_LEASE_MS, 30_000)
   if (!lease) {
     throw new Error("Could not acquire short journal lease for release state")
   }

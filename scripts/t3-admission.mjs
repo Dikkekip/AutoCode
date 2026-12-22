@@ -108,20 +108,49 @@ function dailyStarts(journal, projectId, now) {
   return { starts, reset: today + 86_400_000 }
 }
 
-// Only wake the coordinator for an unopened, independently accepted PR.
+// Wake once for publication and, if selected, once for local CI after linkage.
 // T3's watch handles subsequent checks and reviews. The timer never polls GitHub.
 export function nextHandoff(ctx, work, rows) {
   const { config, engine, lease } = ctx
+  const normal = work.discovery || ["daily-limit", "awaiting-handoff", "budget"].includes(work.stop)
+  // A PR event can arrive before the host's reporting lease has been released.
+  // Return that one handoff to the owner before starting a different worker.
+  const reported =
+    !work.stop &&
+    work.item &&
+    !work.pending &&
+    !work.effect &&
+    config.continuous?.delivery?.localCi?.reportOnHold === true
   if (
     config.coordinator.publication !== "pull-request" ||
     config.coordinator.managedHandoff !== true ||
     config.continuous?.delivery?.mode !== "reviewed-pr-merge" ||
-    (!work.discovery && !["daily-limit", "awaiting-handoff", "budget"].includes(work.stop))
+    (!normal && !reported)
   )
     return null
   const items = rows ?? workSummaries(engine.journal, lease.projectId)
   const ready = items.filter((w) => w.phase === "ready")
-  if (ready.some((w) => w.pullRequest?.state === "open")) return null
+  const opened = ready.filter((w) => w.pullRequest?.state === "open")
+  if (opened.length) {
+    if (
+      opened.length !== 1 ||
+      config.continuous.delivery.localCi?.mode !== "isolated-backend-v1" ||
+      config.continuous.delivery.localCi.publish !== true
+    )
+      return null
+    const [item] = opened
+    const revision = item.pullRequest.headSha
+    const key = item.id + ":" + revision
+    if (
+      !/^[a-f0-9]{64}$/.test(item.id) ||
+      !managedWatch(ctx, items) ||
+      engine.journal.read(lease.projectId, "pr-ci-handoff", key) ||
+      (!normal && !engine.journal.read(lease.projectId, "pr-ci-report", key))
+    )
+      return null
+    return { workflowId: item.id, revision, delivery: true, localCi: true }
+  }
+  if (!normal) return null
   const item = ready
     .filter(
       (w) =>
@@ -327,7 +356,7 @@ export async function assertSendAllowed(ctx, effectId, probe = readQuotas) {
 
 function ownedCoordinator(thread, config) {
   // T3 Code sets settled: true automatically when a run completes. Wake eligibility depends on
-  // archive, snooze and pending requests here, plus no active run and idle/completed status in coordinatorReady.
+  // archive, snooze and pending requests here, plus the run and background state in coordinatorReady.
   return (
     thread?.threadId === config.coordinator.parentThreadId &&
     thread.projectId === config.coordinator.projectId &&
@@ -342,9 +371,85 @@ function ownedCoordinator(thread, config) {
   )
 }
 
-export function coordinatorReady(thread, config) {
+// A T3 PR watch keeps the coordinator "waiting" even when it has no work in
+// flight. Only the one reviewed, journal-owned PR may coexist with discovery.
+function managedWatch(ctx, rows) {
+  const { config, engine, lease } = ctx
+  const delivery = config.continuous?.delivery
+  if (
+    config.coordinator.publication !== "pull-request" ||
+    config.coordinator.managedHandoff !== true ||
+    delivery?.mode !== "reviewed-pr-merge" ||
+    !/^[\w.-]+\/[\w.-]+$/.test(delivery.repository)
+  )
+    return null
+  const items = (rows ?? workSummaries(engine.journal, lease.projectId)).filter((w) => w.pullRequest?.state === "open")
+  if (items.length !== 1) return null
+  const [item] = items
+  const { number, headSha, url } = item.pullRequest
+  if (
+    item.phase !== "ready" ||
+    !item.admitted ||
+    item.policyDigest !== engine.policyDigest ||
+    !Number.isSafeInteger(number) ||
+    number <= 0 ||
+    url !== "https://github.com/" + delivery.repository + "/pull/" + number ||
+    !/^[a-f0-9]{40}$/.test(headSha) ||
+    item.candidate?.revision !== headSha ||
+    item.verification?.passed !== true ||
+    item.verification.revision !== headSha ||
+    item.review?.accepted !== true ||
+    item.review.revision !== headSha
+  )
+    return null
+  return { number, url, repository: delivery.repository.toLowerCase(), workflow: item.id, head: headSha }
+}
+
+// A quota hold can authorize just the status for the PR already being watched.
+// Recheck the T3 owner immediately before writing. No PR or review operations.
+export function pendingLocalCi(ctx, inspect = hostThread) {
+  const { config, engine, lease } = ctx
+  const ci = config.continuous?.delivery?.localCi
+  if (ci?.reportOnHold !== true || ci.preflight !== true || ci.publish !== true) return null
+  const watch = managedWatch(ctx)
+  if (
+    !watch ||
+    !/^[a-f0-9]{64}$/.test(watch.workflow) ||
+    engine.journal.read(lease.projectId, "pr-ci-handoff", watch.workflow + ":" + watch.head) ||
+    engine.journal.read(lease.projectId, "pr-ci-report", watch.workflow + ":" + watch.head)
+  )
+    return null
+  const original = inspect(config)
+  if (!coordinatorReady(original, config, watch)) return null
+  return {
+    ...watch,
+    stillIdle() {
+      const current = inspect(config)
+      return coordinatorReady(current, config, watch) && current.latestRunId === original.latestRunId
+    }
+  }
+}
+
+export function coordinatorReady(thread, config, watch = null) {
+  if (!ownedCoordinator(thread, config) || thread.activeRunId !== null || thread.blockedOnThreadWait) return false
+  const tasks = thread.pendingBackgroundTasks ?? []
+  if (!Array.isArray(tasks)) return false
+  if (["idle", "completed"].includes(thread.status)) return !tasks.length && !watch
+  if (!watch || thread.status !== "waiting" || tasks.length !== 1 || thread.openPullRequestCount !== 1) return false
+  const [task] = tasks
+  const links = Array.isArray(thread.pullRequests) ? thread.pullRequests.filter((p) => p?.watching) : []
+  const [pr] = links
   return (
-    ownedCoordinator(thread, config) && thread.activeRunId === null && ["idle", "completed"].includes(thread.status)
+    task?.kind === "monitor" &&
+    task.awaited === true &&
+    task.taskId === "pull-request-watch:github.com/" + watch.repository + "#" + watch.number &&
+    links.length === 1 &&
+    pr.host === "github.com" &&
+    pr.repository === watch.repository &&
+    pr.number === watch.number &&
+    pr.url === watch.url &&
+    pr.state === "open" &&
+    pr.watching === true
   )
 }
 
@@ -448,7 +553,9 @@ export async function tick(ctx, apply = false, host = {}) {
   if (apply && work.discovery && idle?.until > Date.now()) return { action: idle.reason, retryAt: idle.until }
   const inspect = host.thread ?? hostThread
   const original = inspect(config)
-  if (!coordinatorReady(original, config)) return { action: "coordinator-held" }
+  const watch = (!delivery || delivery.localCi) && original?.status === "waiting" ? managedWatch(ctx) : null
+  if (delivery?.localCi && !watch) return { action: "await-pr-watch" }
+  if (!coordinatorReady(original, config, watch)) return { action: "coordinator-held" }
   checkCheckout(config)
   // Never modify the checkout when the subscriptions or native handoff are unavailable.
   let quotas
@@ -464,7 +571,7 @@ export async function tick(ctx, apply = false, host = {}) {
       remember(engine, lease, "idle", { reason: choice.stop, until: Date.now() + 300_000 })
     return { action: choice.stop, revision: choice.revision }
   }
-  const role = delivery ? "delivery" : (choice.item?.phase ?? "research")
+  const role = delivery?.localCi ? "local-ci" : delivery ? "delivery" : (choice.item?.phase ?? "research")
   const key = [choice.workflowId, role, delivery?.revision ?? choice.item?.assignments.length ?? 0].join("/")
   const wait = wakeDelay(last, key, Date.now())
   if (wait) return { action: wait }
@@ -488,7 +595,7 @@ export async function tick(ctx, apply = false, host = {}) {
   )
     throw new Error("Coordinator instructions changed")
   engine.journal.assertOwner(lease, 45_000)
-  const stillIdle = (thread) => coordinatorReady(thread, config) && thread.latestRunId === original.latestRunId
+  const stillIdle = (thread) => coordinatorReady(thread, config, watch) && thread.latestRunId === original.latestRunId
   const observed = inspect(config)
   if (!stillIdle(observed) || observed.providerInstanceId !== original.providerInstanceId)
     return { action: "coordinator-held" }
@@ -602,16 +709,62 @@ export function subscriptionStatus({ config, engine, driver }, quotas) {
       ...(report.retryAt ? { reset: new Date(report.retryAt).toISOString() } : {})
     }
   }
+  const ci = config.continuous.delivery?.localCi
+  const preflight =
+    ci &&
+    engine.journal.db
+      .prepare(
+        "SELECT data FROM records WHERE project=? AND kind='pr-ci-preflight' ORDER BY json_extract(data,'$.at') DESC LIMIT 1"
+      )
+      .get(projectId)
+  const latest = preflight && JSON.parse(preflight.data)
+  const opened = current.find((w) => w.pullRequest?.state === "open")
+  const report =
+    ci && opened && engine.journal.read(projectId, "pr-ci-report", opened.workflow + ":" + opened.revision)?.value
+  const build = stateOf(engine, projectId, "remote-ui")
   return {
     mode: engine.control(projectId).mode,
+    ...(config.continuous.remoteUi && {
+      remoteUi: {
+        state: build?.state ?? "ready",
+        revision: build?.revision,
+        tree: build?.tree,
+        attempt: build?.attempt,
+        artifact: build?.artifact?.sha256,
+        completedAt: build?.completedAt,
+        retryAt: build?.retryAt,
+        reason: build?.reason
+      }
+    }),
     work: delivery && !stalled ? (eligible ? "delivery" : "quota") : work,
     publication: config.coordinator.publication,
     ...(config.continuous.delivery
       ? {
           delivery: {
             mode: config.continuous.delivery.mode,
+            ...(ci && {
+              localCi: {
+                mode: ci.mode,
+                preflight: ci.preflight === true,
+                publish: ci.publish === true,
+                reportOnHold: ci.reportOnHold === true,
+                report: report
+                  ? { state: report.state, number: report.number, head: report.head, main: report.main }
+                  : null,
+                context: ci.context,
+                last: latest
+                  ? {
+                      status: latest.status,
+                      at: latest.at,
+                      main: latest.main,
+                      head: latest.head,
+                      attempt: latest.attempt
+                    }
+                  : null
+              }
+            }),
             next: delivery?.workflowId ?? null,
-            open: current.find((w) => w.pullRequest?.state === "open")?.pullRequest?.url ?? null,
+            open: opened?.pullRequest.url ?? null,
             merged: workflows.filter((w) => w.phase === "done" && w.pullRequest?.state === "merged").length,
             deployment: config.continuous.delivery.deploy === true,
             release: config.continuous.delivery.release === true,

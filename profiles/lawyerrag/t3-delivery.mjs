@@ -7,6 +7,8 @@ import {
   assertCheckRun,
   assertNoDeployment,
   assertPolicy,
+  assertPullRequest,
+  localStatus,
   mergeGate,
   normalizeFeedback,
   ORIGIN,
@@ -20,6 +22,7 @@ import {
   inspectCandidate,
   integrationProof,
   localGit,
+  preflightSlot,
   readMain,
   upstream
 } from "./t3-integration.mjs"
@@ -58,9 +61,11 @@ function github(path, method = "GET", body) {
 }
 
 const api = (path, ...args) => github("repos/" + REPO + path, ...args)
-function remotePolicy() {
+function remotePolicy(config) {
   assertNoDeployment(api(""), api("/actions/workflows?per_page=100"), api("/hooks?per_page=100"))
   requireThat(github("user").login === "Dikkekip", "Expected the authorized repository owner")
+  if (config.continuous.delivery.localCi !== undefined)
+    requireThat(api("/actions/permissions")?.enabled === false, "Hosted workflows need review before local delivery")
 }
 
 function observe(number) {
@@ -144,7 +149,7 @@ function prMarker(target) {
   return "<!-- autocode-lawyerrag " + target.workflow + " " + target.head + " -->"
 }
 
-export function packet(item, target, details, proof, summary, autoRelease = false) {
+export function packet(item, target, details, proof, summary, autoRelease = false, publishLocal = false) {
   const impact = summary ?? item.proposal.title
   requireThat(
     typeof impact === "string" &&
@@ -184,7 +189,12 @@ export function packet(item, target, details, proof, summary, autoRelease = fals
       result("schema") +
       ".",
     "",
-    "The test sets overlap. GitHub Required CI and any required repository approvals must pass before merge.",
+    ...(proof.results.local && publishLocal
+      ? [
+          "The local CI run also passed repository integrity, workflow validation, secret scanning, import tests, PostgreSQL suites, and the OpenAPI check.",
+          "The test sets overlap. AutoCode requires the matching local CI result on GitHub and all required repository approvals before merge."
+        ]
+      : ["The test sets overlap. GitHub Required CI and any required repository approvals must pass before merge."]),
     autoRelease === true
       ? "After merge, AutoCode stages, tags, deploys to K3s, and verifies the live release automatically."
       : "This PR does not publish a release or deploy the application.",
@@ -249,11 +259,15 @@ function assertAvailable(ctx, item) {
     .prepare("SELECT id FROM effects WHERE project=? AND json_extract(data,'$.status') IN ('prepared','uncertain')")
     .all(lease.projectId)
   requireThat(
-    outstanding.every((row) =>
-      ["push", "create", "merge", "close-for-repair"].some(
-        (kind) => row.id === identity({ workflow: item.id, head: item.candidate?.revision }, kind)
+    outstanding.every((row) => {
+      const target = { workflow: item.id, head: item.candidate?.revision }
+      return (
+        ["push", "create", "merge", "close-for-repair"].some((kind) => row.id === identity(target, kind)) ||
+        (config.continuous.delivery.localCi?.publish === true &&
+          row.id.startsWith(identity(target, "local-ci-")) &&
+          /^[a-f0-9]{64}$/.test(row.id.slice(identity(target, "local-ci-").length)))
       )
-    ),
+    }),
     "Reconcile unrelated pending operations before delivery"
   )
   requireThat(
@@ -330,7 +344,7 @@ function feedbackReason(gate, number) {
   return prefix + details.slice(0, 3000 - prefix.length - suffix.length).trimEnd() + suffix
 }
 
-function repairPullRequest(ctx, item, target, ref, gate, connector) {
+function repairPullRequest(ctx, item, target, ref, gate, connector, local) {
   const { config, engine, lease } = ctx
   const { autoRepairPrFeedback } = config.continuous.delivery
   const maxPrRepairs = config.continuous.delivery.maxPrRepairs ?? 2
@@ -375,8 +389,8 @@ function repairPullRequest(ctx, item, target, ref, gate, connector) {
   const payload = { repository: REPO, number: ref.number, head: target.head, reasonDigest: digest(reason) }
   const ciStatus = retained?.ciStatus ?? gate.ciStatus ?? "failed"
   if (!closed) {
-    remotePolicy()
-    const latest = mergeGate(observe(ref.number), target, ref.number, ctx.profile.promotionPolicy)
+    remotePolicy(config)
+    const latest = mergeGate(observe(ref.number), target, ref.number, ctx.profile.promotionPolicy, local)
     requireThat(digest(latest) === digest(gate), "PR feedback changed before repair")
   }
   if (!retained)
@@ -410,6 +424,201 @@ function repairPullRequest(ctx, item, target, ref, gate, connector) {
     number: ref.number,
     prRepairCount: count + 1,
     reason
+  }
+}
+
+// Only post a success after all required checks ran on this exact proposed
+// integration. A lost response can be reconciled from the same status object.
+function attestLocal(ctx, item, target, ref, observed, preflight = null) {
+  const { config, engine, lease } = ctx
+  const { journal } = engine
+  const p = assertPullRequest(observed, target, ref.number)
+  if (
+    p.state !== "OPEN" ||
+    p.closed !== false ||
+    p.merged !== false ||
+    p.isDraft !== false ||
+    p.mergeable === "CONFLICTING" ||
+    p.mergeStateStatus === "DIRTY" ||
+    p.baseRefOid !== observed.ref.target.oid
+  )
+    return { observed, local: null }
+  const main = readMain(config)
+  requireThat(main === p.baseRefOid, "Base changed before local verification")
+  if (preflight) requireThat(preflight.main === main, "Main changed since preflight")
+  const proof = preflight?.proof ?? integrationProof(ctx, item, target, main)
+  const request = localStatus(config, target, main, proof)
+  const kind = "local-ci-" + proof.digest
+  const key = identity(target, kind)
+  const payload = { head: target.head, main, proof: proof.digest, request }
+  const result = (id) => {
+    requireThat(typeof id === "string" && id.length > 0, "Expected a GitHub status identity")
+    return { id, head: target.head, main, proof: proof.digest, description: request.description }
+  }
+  const pending = journal.db
+    .prepare("SELECT id FROM effects WHERE project=? AND json_extract(data,'$.status') IN ('prepared','uncertain')")
+    .all(lease.projectId)
+  const latest = observe(ref.number)
+  const current = assertPullRequest(latest, target, ref.number)
+  requireThat(
+    current.state === "OPEN" &&
+      current.closed === false &&
+      current.merged === false &&
+      current.isDraft === false &&
+      current.baseRefOid === main &&
+      latest.ref.target.oid === main &&
+      current.mergeable !== "CONFLICTING" &&
+      current.mergeStateStatus !== "DIRTY",
+    "PR changed during local CI"
+  )
+  const rollup = current.commits.nodes[0].commit.statusCheckRollup
+  requireThat(
+    rollup === null || (rollup?.contexts?.pageInfo?.hasNextPage === false && Array.isArray(rollup.contexts.nodes)),
+    "Incomplete CI observation"
+  )
+  const matches = (rollup?.contexts.nodes ?? []).filter(
+    (j) => j.context === request.context || j.name === request.context
+  )
+  const [status] = matches
+  let existing = null
+  if (matches.length) {
+    requireThat(
+      matches.length === 1 &&
+        status?.__typename === "StatusContext" &&
+        status.creator?.login === "Dikkekip" &&
+        status.commit?.oid === target.head &&
+        status.state === "SUCCESS",
+      "Unowned or unsuccessful CI status"
+    )
+    if (status.description === request.description) existing = result(status.id)
+    else {
+      // Only supersede our own older pass when the tested base or toolchain changes.
+      const prior = /verified result ([0-9a-f]{64})$/.exec(status.description ?? "")?.[1]
+      const old = prior && journal.effect(identity(target, "local-ci-" + prior))
+      requireThat(
+        old?.projectId === lease.projectId &&
+          old.status === "confirmed" &&
+          old.result?.id === status.id &&
+          old.result.head === target.head &&
+          old.result.description === status.description,
+        "Refusing to overwrite an unknown status"
+      )
+    }
+  }
+  if (!existing) {
+    requireThat(
+      pending.every((row) => row.id === key),
+      "Earlier publication needs reconciliation"
+    )
+    ctx.assertNativeStopped(config)
+    remotePolicy(config)
+    requireThat(readMain(config) === main, "Main changed before CI publication")
+    if (preflight) requireThat(preflight.stillIdle(), "PR watch changed before CI publication")
+  } else {
+    // A prepared repair may resume with an already confirmed CI receipt.
+    requireThat(
+      pending.every(
+        (row) =>
+          row.id === key ||
+          (row.id === identity(target, "close-for-repair") && journal.effect(key)?.status === "confirmed")
+      ),
+      "Earlier publication needs reconciliation"
+    )
+  }
+  const local = sendOnce(ctx, target, kind, payload, existing, () => {
+    const posted = api("/statuses/" + target.head, "POST", request)
+    requireThat(
+      posted?.state === request.state &&
+        posted.context === request.context &&
+        posted.description === request.description &&
+        posted.creator?.login === "Dikkekip",
+      "Unexpected CI status response"
+    )
+    return result(posted.node_id)
+  })
+  return { observed: existing ? latest : observe(ref.number), local }
+}
+
+function ownedRef(ctx, item, target, creation) {
+  const ref = creation?.result
+  requireThat(
+    creation?.status === "confirmed" &&
+      creation.projectId === ctx.lease.projectId &&
+      creation.tool === "lawyerrag.create" &&
+      ref?.url === PR_URL + ref?.number &&
+      ref.number === item.pullRequest.number &&
+      ref.url === item.pullRequest.url &&
+      ref.head === target.head &&
+      ref.branch === target.branch &&
+      item.pullRequest.branch === target.branch &&
+      item.pullRequest.headSha === target.head,
+    "Unowned or inconsistent PR linkage"
+  )
+  return ref
+}
+
+// One status-only attempt for an already watched PR during a quota hold.
+// Only consume an exact, completed preflight. The coordinator separately
+// handles events, ambiguous receipts, review, repairs and merge decisions.
+export function publishPreflight(ctx, watch) {
+  const { config, engine, lease, profile } = ctx
+  const { journal } = engine
+  const ci = config.continuous.delivery.localCi
+  if (!watch || ci?.reportOnHold !== true || ci.preflight !== true || ci.publish !== true) return null
+  requireThat(!process.env.T3CODE_THREAD_ID, "Status-only reporting belongs to the host loop")
+  assertPolicy(config, profile.promotionPolicy)
+  const id = watch.workflow + ":" + watch.head
+  if (journal.read(lease.projectId, "pr-ci-report", id) || journal.read(lease.projectId, "pr-ci-handoff", id))
+    return null
+  const item = engine.get(lease.projectId, watch.workflow).value
+  assertAvailable(ctx, item)
+  const target = acceptedCandidate(ctx, item)
+  requireThat(item.pullRequest?.state === "open" && target.head === watch.head, "Unmatched watched PR")
+  const ref = ownedRef(ctx, item, target, journal.effect(identity(target, "create")))
+  requireThat(ref.number === watch.number && ref.url === watch.url, "PR watch does not match the creation receipt")
+  const { key, main } = preflightSlot(config, target)
+  const last = journal.read(lease.projectId, "pr-ci-preflight", key)?.value
+  if (last?.status !== "passed") return null
+  ctx.assertNativeStopped(config)
+  inspectCandidate(config, item, target)
+  const proof = integrationProof(ctx, item, target, main, { cacheOnly: true })
+  requireThat(
+    last.main === main && last.head === target.head && last.tree === proof.identity.tree && last.proof === proof.digest,
+    "Unmatched preflight receipt"
+  )
+  localStatus(config, target, main, proof)
+  if (!watch.stillIdle()) return null
+  const start = { number: ref.number, main, head: target.head, proof: proof.digest, at: Date.now() }
+  const save = (fields, version) =>
+    journal.transaction(lease, () => journal.write("pr-ci-report", id, { ...start, ...fields }, version))
+  const version = save({ state: "started" }, 0)
+  try {
+    const { local, observed } = attestLocal(ctx, item, target, ref, observe(ref.number), {
+      main,
+      proof,
+      stillIdle: watch.stillIdle
+    })
+    const p = assertPullRequest(observed, target, ref.number)
+    const statuses = p.commits.nodes[0].commit.statusCheckRollup?.contexts
+    const rows = statuses?.nodes?.filter((row) => row.context === ci.context || row.name === ci.context)
+    const status = rows?.[0]
+    requireThat(
+      local &&
+        statuses?.pageInfo?.hasNextPage === false &&
+        rows?.length === 1 &&
+        status.__typename === "StatusContext" &&
+        status.commit?.oid === target.head &&
+        status.creator?.login === "Dikkekip" &&
+        status.state === "SUCCESS" &&
+        status.id === local.id &&
+        status.description === local.description,
+      "Awaiting coordinator confirmation of CI status"
+    )
+    save({ state: "reported", statusId: local.id }, version)
+    return { state: "reported", number: ref.number, head: target.head }
+  } catch (error) {
+    save({ state: "held" }, version)
+    throw error
   }
 }
 
@@ -461,10 +670,11 @@ export function deliver(ctx, id, { apply = false, connector = false } = {}) {
         details,
         proof,
         config.continuous.delivery.summaries?.[target.head],
-        config.continuous.delivery.release === true && config.continuous.delivery.deploy === true
+        config.continuous.delivery.release === true && config.continuous.delivery.deploy === true,
+        config.continuous.delivery.localCi?.publish === true
       )
       ctx.assertNativeStopped(config)
-      remotePolicy()
+      remotePolicy(config)
       requireThat(main === readMain(config), "Upstream changed during preparation")
       push(ctx, target)
       const payload = {
@@ -490,22 +700,23 @@ export function deliver(ctx, id, { apply = false, connector = false } = {}) {
     return { action: "watch", workflow: id, ...ref, until: "merged" }
   }
 
-  ref = creation?.result
-  requireThat(
-    creation?.status === "confirmed" &&
-      ref?.url === PR_URL + ref?.number &&
-      ref.number === item.pullRequest.number &&
-      ref.url === item.pullRequest.url &&
-      ref.head === target.head &&
-      ref.branch === target.branch &&
-      item.pullRequest.branch === target.branch &&
-      item.pullRequest.headSha === target.head,
-    "Unowned or inconsistent PR linkage"
-  )
-  const observation = observe(ref.number)
-  const gate = mergeGate(observation, target, ref.number, policy)
+  ref = ownedRef(ctx, item, target, creation)
+  let observation = observe(ref.number)
+  let local
+  if (config.continuous.delivery.localCi?.publish === true) {
+    const key = item.id + ":" + target.head
+    const journal = engine.journal
+    const attestation = attestLocal(ctx, item, target, ref, observation)
+    // Leave a failed read eligible for the existing bounded wake retry. An
+    // ambiguous write is held by the effect journal until its receipt arrives.
+    if (!journal.read(lease.projectId, "pr-ci-handoff", key))
+      journal.transaction(lease, () => journal.write("pr-ci-handoff", key, { number: ref.number, at: Date.now() }, 0))
+    observation = attestation.observed
+    local = attestation.local
+  }
+  const gate = mergeGate(observation, target, ref.number, policy, local)
   if (gate.action === "merged") return close(ctx, item, target, ref, observation)
-  const repair = repairPullRequest(ctx, item, target, ref, gate, connector)
+  const repair = repairPullRequest(ctx, item, target, ref, gate, connector, local)
   if (repair) return repair
   if (gate.action === "closed-unmerged") {
     record(ctx, item, ref, { state: "closed", ciStatus: item.pullRequest.ciStatus ?? "pending" })
@@ -521,10 +732,11 @@ export function deliver(ctx, id, { apply = false, connector = false } = {}) {
   requireThat(main === gate.base, "Recheck changed base before merge")
   const proof = integrationProof(ctx, item, target, main)
   ctx.assertNativeStopped(config)
-  remotePolicy()
-  assertCheckRun(api("/actions/runs/" + gate.runId), target, gate)
+  remotePolicy(config)
+  if (local) requireThat(gate.localProof === proof.digest, "CI evidence changed before merge")
+  else assertCheckRun(api("/actions/runs/" + gate.runId), target, gate)
   const latest = observe(ref.number)
-  const renewed = mergeGate(latest, target, ref.number, policy)
+  const renewed = mergeGate(latest, target, ref.number, policy, local)
   requireThat(digest(renewed) === digest(gate), "Review, checks or base changed during integration")
   const payload = {
     repository: REPO,

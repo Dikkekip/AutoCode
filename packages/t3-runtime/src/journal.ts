@@ -218,6 +218,20 @@ export class T3Journal {
     return row ? { projectId, owner: this.owner, fence: Number(row.fence) } : null
   }
 
+  /** Retry only a busy acquisition, never a transaction or an external action. */
+  acquireWithin(projectId: string, ttlMs: number, waitMs: number): T3Lease | null {
+    if (!Number.isSafeInteger(waitMs) || waitMs < 0) throw new Error("Invalid project lease wait")
+    this.assertOutsideTransaction()
+    const deadline = performance.now() + waitMs
+    const wait = new Int32Array(new SharedArrayBuffer(4))
+    for (;;) {
+      const lease = this.acquire(projectId, ttlMs)
+      const remaining = deadline - performance.now()
+      if (lease || remaining <= 0) return lease
+      Atomics.wait(wait, 0, 0, Math.min(200, remaining))
+    }
+  }
+
   assertOwner(lease: T3Lease, reserveMs = 0): void {
     if (!Number.isSafeInteger(reserveMs) || reserveMs < 0) throw new Error("Invalid lease time reservation")
     const current = this.db.prepare("SELECT owner,fence,expires FROM leases WHERE project=?").get(lease.projectId)

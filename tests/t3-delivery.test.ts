@@ -17,7 +17,8 @@ import {
   REPO,
   REPO_ID
 } from "../profiles/lawyerrag/t3-checks.mjs"
-import { deliver, sendOnce } from "../profiles/lawyerrag/t3-delivery.mjs"
+import { deliver, publishPreflight, sendOnce } from "../profiles/lawyerrag/t3-delivery.mjs"
+import { backendResult, localContext, localPolicy } from "../profiles/lawyerrag/t3-local-ci.mjs"
 
 // Keep all network and git activity outside these tests. Exercise real leases,
 // verification receipts, remote operation transitions and workflow closure.
@@ -36,6 +37,7 @@ vi.mock("node:child_process", async (importOriginal) => ({
 vi.mock("../profiles/lawyerrag/t3-integration.mjs", () => ({
   inspectCandidate: () => ({ subject: "fix: preserve reviewed output", tests: ["test_export.py"] }),
   integrationProof: mock.proof,
+  preflightSlot: () => ({ key: "slot", main: base }),
   upstream: mock.upstream,
   localGit: mock.git,
   readMain: mock.main,
@@ -167,7 +169,7 @@ describe("hosted LawyerRAG requirements", () => {
       { total_count: 3, workflows: [...workflows.workflows, { path: "new.yml", state: "active" }] }
     ])
       expect(() => assertNoDeployment(repository, edited, [])).toThrow()
-    for (const event of ["pull_request", "workflow_run", "push", "*", "create"])
+    for (const event of ["pull_request", "workflow_run", "push", "*", "create", "status"])
       expect(() => assertNoDeployment(repository, workflows, [{ active: true, events: [event] }])).toThrow()
   })
   it("requires the expected SHA, author, repository and branch for open and closed PRs", () => {
@@ -554,7 +556,7 @@ function setup(prRepairCount = 0) {
   const action = (connector = false) => deliver(ctx, item.id, { apply: true, connector })
   return { ctx, item, action, journal }
 }
-function host(loseCloseReply = false) {
+function host(loseCloseReply = false, loseStatusReply = false) {
   const { repo, pr, rollup } = observation()
   let exists = false
   const writes: string[] = []
@@ -586,6 +588,7 @@ function host(loseCloseReply = false) {
       body
     })
   }
+  const actions = { enabled: false }
   function merge() {
     Object.assign(pr, { state: "MERGED", closed: true, merged: true, mergeCommit: { oid: merged } })
     mock.main.mockReturnValue(merged)
@@ -600,9 +603,28 @@ function host(loseCloseReply = false) {
       if (path === "user") return '{"login":"Dikkekip"}'
       if (path === "repos/" + REPO) return JSON.stringify(repository)
       if (path.includes("/actions/workflows?")) return JSON.stringify(workflows)
+      if (path.endsWith("/actions/permissions")) return JSON.stringify(actions)
       if (path.includes("/hooks?")) return "[]"
       if (path.includes("/pulls?")) return JSON.stringify(pulls)
       if (path.endsWith("/actions/runs/234")) return JSON.stringify(run)
+    }
+    if (method === "POST" && path === "repos/" + REPO + "/statuses/" + head && body.context === localContext) {
+      writes.push("status")
+      const creator = { login: "Dikkekip" }
+      const id = "github-status-" + writes.length
+      rollup.contexts.nodes = [
+        {
+          __typename: "StatusContext",
+          id,
+          context: body.context,
+          description: body.description,
+          state: body.state.toUpperCase(),
+          commit: { oid: head },
+          creator
+        }
+      ]
+      if (loseStatusReply) throw Error("lost response")
+      return JSON.stringify({ ...body, node_id: id, creator })
     }
     if (method === "POST" && path === "repos/" + REPO + "/issues/5/comments" && body.body.includes("repair")) {
       writes.push("comment")
@@ -631,8 +653,301 @@ function host(loseCloseReply = false) {
     }
     throw Error("unknown API operation")
   })
-  return { writes, pr, rollup, addPr, merge }
+  return { writes, pr, rollup, addPr, merge, repo, actions }
 }
+
+function localHost(lost = false) {
+  const current = setup()
+  const remote = host(false, lost)
+  const { ctx, item } = current
+  const images = Object.fromEntries(
+    ["backend", "postgres", "gitleaks", "actionlint", "swagger"].map((k, i) => [k, "sha256:" + String(i).repeat(64)])
+  )
+  const policy = {
+    mode: "isolated-backend-v1",
+    preflight: true,
+    reportOnHold: false,
+    publish: true,
+    context: localContext,
+    dependencies: "a".repeat(64),
+    images
+  }
+  Object.assign(ctx.config.continuous.delivery, { localCi: policy, requiredCheck: localContext })
+  const identity = {
+    main: base,
+    head,
+    tree,
+    receipt: item.verification.receiptDigest,
+    workflow: item.id,
+    local: localPolicy(ctx.config)
+  }
+  const outputs = Object.fromEntries(
+    ["secrets", "workflows", "openapi", "backend", "aggregate"].map((key) => [key, digest(key)])
+  )
+  const results = {
+    lint: { passed: true },
+    focused: { summary: "2 passed", passed: true },
+    baseline: { summary: "4 passed", passed: true },
+    schema: { summary: "6 passed", passed: true },
+    local: {
+      passed: true,
+      outputs,
+      flags: { backend: true, agent_bridge: false, smart_scan: false, backend_full_contracts: false },
+      suites: {
+        changed: { passed: 2, skipped: 0 },
+        imports: { passed: 32, skipped: 0 },
+        mcp: { passed: 15, skipped: 0 },
+        prosesskriv: { passed: 39, skipped: 0 }
+      }
+    }
+  }
+  const proof = { identity, results, digest: digest({ identity, results }) }
+  mock.proof.mockReturnValue(proof)
+  remote.rollup.contexts.nodes = []
+  return { ...current, ...remote, proof, localCi: policy }
+}
+
+function reportingHost(lost = false) {
+  const host = localHost(lost)
+  const { action, ctx, localCi, item, journal, proof } = host
+  expect(action().action).toBe("watch")
+  vi.stubEnv("T3CODE_THREAD_ID", "")
+  localCi.reportOnHold = true
+  const watch = { workflow: item.id, head, number: 5, url: PR_URL + 5, stillIdle: vi.fn(() => true) }
+  const complete = (edit = {}) =>
+    journal.transaction(ctx.lease, () =>
+      journal.write(
+        "pr-ci-preflight",
+        "slot",
+        { status: "passed", main: base, head, tree, proof: proof.digest, ...edit },
+        0
+      )
+    )
+  const report = () => publishPreflight(ctx, watch)
+  const saved = () => journal.read(ctx.lease.projectId, "pr-ci-report", item.id + ":" + head)?.value
+  mock.exec.mockClear()
+  return { ...host, watch, complete, report, saved }
+}
+
+describe("host reporting during quota holds", () => {
+  it("posts once from a retained proof and leaves the guarded handoff to the coordinator", () => {
+    const { action, writes, ctx, journal, item, complete, report, saved, watch } = reportingHost()
+    expect(() => action()).toThrow("authorized T3")
+    expect(report()).toBeNull()
+    expect(mock.exec).not.toHaveBeenCalled()
+    complete()
+    expect(report()).toMatchObject({ state: "reported", head, number: 5 })
+    expect(watch.stillIdle).toHaveBeenCalledTimes(2)
+    expect(mock.proof).toHaveBeenLastCalledWith(ctx, expect.anything(), expect.anything(), base, { cacheOnly: true })
+    expect(saved()).toMatchObject({ state: "reported", head, number: 5, statusId: "github-status-3" })
+    expect(journal.read(ctx.lease.projectId, "pr-ci-handoff", item.id + ":" + head)).toBeFalsy()
+    mock.exec.mockClear()
+    expect(report()).toBeNull()
+    expect(mock.exec).not.toHaveBeenCalled()
+    expect(writes).toEqual(["push", "create", "status"])
+    vi.stubEnv("T3CODE_THREAD_ID", "parent")
+    expect(action()).toMatchObject({ action: "done", merged })
+    expect(writes).toEqual(["push", "create", "status", "merge"])
+  })
+  it("requires the independent host opt-in and a matching watch, never publishes a failed check", () => {
+    const { complete, report, saved, localCi, watch } = reportingHost()
+    complete({ status: "failed" })
+    localCi.reportOnHold = false
+    expect(report()).toBeNull()
+    localCi.reportOnHold = true
+    vi.stubEnv("T3CODE_THREAD_ID", "another-thread")
+    expect(report).toThrow("host loop")
+    vi.stubEnv("T3CODE_THREAD_ID", "")
+    expect(report()).toBeNull()
+    watch.number++
+    expect(report).toThrow("creation receipt")
+    expect(saved()).toBeFalsy()
+    expect(mock.exec).not.toHaveBeenCalled()
+  })
+  it.each([
+    { head: merged },
+    { main: merged },
+    { tree: merged },
+    { proof: "bad" }
+  ])("blocks stale preflight evidence %o before any GitHub access", (edit) => {
+    const { complete, report } = reportingHost()
+    complete(edit)
+    expect(report).toThrow("Unmatched preflight")
+    expect(mock.exec).not.toHaveBeenCalled()
+  })
+  it("stops if the owner wakes between the check and the write", () => {
+    const { watch, complete, report, saved, writes } = reportingHost()
+    complete()
+    watch.stillIdle.mockReturnValueOnce(true).mockReturnValueOnce(false)
+    expect(report).toThrow("watch changed")
+    expect(saved()).toMatchObject({ state: "held" })
+    expect(report()).toBeNull()
+    expect(writes).toEqual(["push", "create"])
+  })
+  it("refuses a changed upstream and does not repeat an unconfirmed attempt", () => {
+    const { complete, report, saved, writes, pr, repo } = reportingHost()
+    complete()
+    mock.main.mockReturnValue(merged)
+    pr.baseRefOid = merged
+    repo.ref.target.oid = merged
+    expect(report).toThrow("Main changed since preflight")
+    expect(saved()).toMatchObject({ state: "held" })
+    expect(writes).toEqual(["push", "create"])
+  })
+  it("leaves a lost write for reconciliation without resending", () => {
+    const { complete, report, saved, writes, action } = reportingHost(true)
+    complete()
+    expect(report).toThrow("unconfirmed")
+    expect(saved()).toMatchObject({ state: "held" })
+    expect(report()).toBeNull()
+    vi.stubEnv("T3CODE_THREAD_ID", "parent")
+    expect(action()).toMatchObject({ action: "done", merged })
+    expect(writes).toEqual(["push", "create", "status", "merge"])
+  })
+})
+
+describe("isolated LawyerRAG CI", () => {
+  it("requires all applicable suites and rejects missing, skipped or out-of-scope checks", () => {
+    const flags = { backend: true, agent_bridge: false, smart_scan: false, backend_full_contracts: false }
+    const suites = {
+      changed: { passed: 3, skipped: 0 },
+      imports: { passed: 32, skipped: 0 },
+      mcp: { passed: 15, skipped: 0 },
+      prosesskriv: { passed: 39, skipped: 0 }
+    }
+    const status = (edits = {}, tests = {}) =>
+      backendResult(
+        "LOCAL_BACKEND_RESULT " + JSON.stringify({ flags: { ...flags, ...edits }, suites: { ...suites, ...tests } })
+      )
+    expect(status()).toEqual({ flags, suites })
+    expect(() => backendResult("0 passed")).toThrow()
+    for (const change of [
+      { backend: false },
+      { agent_bridge: true },
+      { smart_scan: true },
+      { backend_full_contracts: true },
+      { reports_ui: true }
+    ])
+      expect(() => status(change)).toThrow()
+    for (const change of [
+      { changed: undefined },
+      { mcp: { passed: 15, skipped: 1 } },
+      { prosesskriv: { passed: 19, skipped: 0 } }
+    ])
+      expect(() => status({}, change)).toThrow()
+  })
+  it("posts one verified status, waits for review and reuses only the matching journal receipt", () => {
+    const { action, pr, rollup, writes, ctx, item, journal } = localHost()
+    expect(action().action).toBe("watch")
+    pr.reviewRequests.totalCount = 1
+    expect(action().reason).toBe("review-or-discussion")
+    expect(rollup.contexts.nodes[0]).toMatchObject({ context: localContext, state: "SUCCESS" })
+    expect(journal.read(ctx.lease.projectId, "pr-ci-handoff", item.id + ":" + head)?.value).toMatchObject({ number: 5 })
+    expect(action().reason).toBe("review-or-discussion")
+    expect(writes).toEqual(["push", "create", "status"])
+    pr.reviewRequests.totalCount = 0
+    expect(action()).toMatchObject({ action: "done", merged, tree })
+    expect(writes).toEqual(["push", "create", "status", "merge"])
+  })
+  it("does not replace hosted checks or publish status in preflight-only mode", () => {
+    const { ctx, action, writes, localCi, rollup } = localHost()
+    localCi.publish = false
+    ctx.config.continuous.delivery.requiredCheck = "Required CI"
+    expect(action().action).toBe("watch")
+    rollup.contexts.nodes = []
+    expect(action().reason).toBe("missing-or-untrusted-Required CI")
+    expect(writes).toEqual(["push", "create"])
+  })
+  it("blocks publication when hosted workflows become active or offline tests fail", () => {
+    const { ctx, action, actions, writes, journal, item } = localHost()
+    actions.enabled = true
+    expect(() => action()).toThrow("Hosted workflows")
+    expect(writes).toEqual([])
+    actions.enabled = false
+    expect(action().action).toBe("watch")
+    mock.proof.mockImplementationOnce(() => {
+      throw Error("Incomplete offline checks")
+    })
+    expect(() => action()).toThrow("offline checks")
+    expect(journal.read(ctx.lease.projectId, "pr-ci-handoff", item.id + ":" + head)).toBeFalsy()
+    actions.enabled = true
+    expect(() => action()).toThrow("Hosted workflows")
+    expect(writes).toEqual(["push", "create"])
+  })
+  it("does not let a local pass override required branch checks or review counts", () => {
+    const { action, writes, repo } = localHost()
+    expect(action().action).toBe("watch")
+    repo.ref.branchProtectionRule = {
+      requiresApprovingReviews: false,
+      requiresStatusChecks: true,
+      requiredStatusCheckContexts: ["another gate"]
+    }
+    expect(action().reason).toBe("branch-protection")
+    repo.ref.branchProtectionRule = {
+      requiresApprovingReviews: true,
+      requiresStatusChecks: true,
+      requiredApprovingReviewCount: 2,
+      requiredStatusCheckContexts: [localContext]
+    }
+    expect(action().reason).toBe("approval-required")
+    expect(writes).toEqual(["push", "create", "status"])
+  })
+  it("reconciles a lost GitHub status response without repeating it", () => {
+    const { action, writes } = localHost(true)
+    action()
+    expect(() => action()).toThrow("unconfirmed")
+    expect(writes).toEqual(["push", "create", "status"])
+    expect(action().action).toBe("done")
+    expect(writes).toEqual(["push", "create", "status", "merge"])
+  })
+  it("rejects an unowned, missing or altered status and a base move", () => {
+    const { action, pr, repo, rollup, writes } = localHost()
+    action()
+    pr.reviewRequests.totalCount = 1
+    action()
+    pr.reviewRequests.totalCount = 0
+    const [real] = rollup.contexts.nodes
+    for (const edit of [
+      { creator: { login: "other" } },
+      { id: "other" },
+      { commit: { oid: merged } },
+      { state: "FAILURE" },
+      { description: "other" }
+    ]) {
+      rollup.contexts.nodes = [{ ...real, ...edit }]
+      expect(() => action()).toThrow()
+    }
+    rollup.contexts.nodes = []
+    expect(() => action()).toThrow()
+    rollup.contexts.nodes = [real]
+    repo.ref.target.oid = merged
+    expect(action().reason).toBe("draft-or-base-moved")
+    expect(writes).toEqual(["push", "create", "status"])
+  })
+  it("keeps hosted checks mandatory by default and rejects a weak or stale local policy", () => {
+    const { ctx, action, proof, writes, localCi } = localHost()
+    const { delivery } = ctx.config.continuous
+    delivery.requiredCheck = "Required CI"
+    expect(() => action()).toThrow()
+    delivery.requiredCheck = localContext
+    localCi.images.backend = "latest"
+    expect(() => action()).toThrow("pinned")
+    localCi.images.backend = "sha256:" + "0".repeat(64)
+    action()
+    for (const edit of [{ main: merged }, { head: merged }, { workflow: "other" }, { receipt: "other" }]) {
+      const identity = { ...proof.identity, ...edit }
+      mock.proof.mockReturnValueOnce({ ...proof, identity, digest: digest({ identity, results: proof.results }) })
+      expect(() => action()).toThrow("different revision")
+    }
+    proof.results.local.suites.mcp.skipped = 1
+    proof.digest = digest({ identity: proof.identity, results: proof.results })
+    expect(() => action()).toThrow("Missing or skipped")
+    proof.results.local.passed = false
+    proof.digest = digest({ identity: proof.identity, results: proof.results })
+    expect(() => action()).toThrow("incomplete")
+    expect(writes).toEqual(["push", "create"])
+  })
+})
 
 const repairKey = "lawyerrag:" + target.workflow + ":" + head + ":close-for-repair"
 
