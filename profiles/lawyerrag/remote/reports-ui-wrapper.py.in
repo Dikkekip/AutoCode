@@ -1,0 +1,72 @@
+#!/usr/bin/python3 -I
+import hashlib
+import os
+import pwd
+import re
+import stat
+import sys
+
+HELPER = "/data/projects/.lawyerrag-build-tools/build-reports-ui"
+DIGEST = "10fe7371feb1f8b26b0a3b28f60f5d05927e8a7bf0e219feb43b5fc3915a2b35"
+
+
+def require(ok):
+    if not ok:
+        raise ValueError
+
+
+def open_helper(uid):
+    flags = os.O_DIRECTORY | os.O_NOFOLLOW
+    parent = os.open("/", flags)
+    try:
+        for part in HELPER.split("/")[1:-1]:
+            child = os.open(part, flags, dir_fd=parent)
+            os.close(parent)
+            parent = child
+            s = os.fstat(parent)
+            require(s.st_uid in (0, uid) and not (s.st_mode & 0o022))
+        fd = os.open(os.path.basename(HELPER), os.O_RDONLY | os.O_NOFOLLOW |
+                     os.O_NONBLOCK, dir_fd=parent)
+    finally:
+        os.close(parent)
+    return os.fdopen(fd, "rb")
+
+
+def identity(file, uid):
+    s = os.fstat(file.fileno())
+    require(s.st_uid == uid and s.st_nlink == 1)
+    require(s.st_mode == (stat.S_IFREG | 0o700))
+    return s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns
+
+
+def main():
+    os.umask(0o077)
+    uid = os.getuid()
+    require(uid == os.geteuid() == 1000 and len(sys.argv) == 1)
+    require("SSH_TTY" not in os.environ)
+    cmd = re.fullmatch(r"reports-ui ([0-9a-f]{40})",
+                       os.environ.get("SSH_ORIGINAL_COMMAND", ""))
+    conn = re.fullmatch(r"100\.64\.0\.1 ([1-9][0-9]{0,4}) 100\.64\.0\.2 22",
+                        os.environ.get("SSH_CONNECTION", ""))
+    require(cmd and conn and int(conn[1]) <= 65535)
+    home = pwd.getpwuid(uid).pw_dir
+    require(home == "/home/builder")
+    os.chdir(home)
+    env = {"HOME": home, "PATH": "/usr/bin:/bin", "LC_ALL": "C"}
+    with open(os.devnull, "rb") as null:
+        os.dup2(null.fileno(), 0)
+    with open_helper(uid) as src:
+        original = identity(src, uid)
+        require(hashlib.file_digest(src, "sha256").hexdigest() == DIGEST)
+        with open_helper(uid) as current:
+            require(identity(current, uid) == original)
+            os.execve(HELPER, [HELPER, cmd[1]], env)
+
+
+try:
+    main()
+except Exception:
+    try:
+        os.write(2, b"BUILD_COMMAND_DENIED\n")
+    finally:
+        os._exit(126)

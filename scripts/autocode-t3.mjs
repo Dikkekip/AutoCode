@@ -16,7 +16,14 @@ import {
   T3TurnDriver,
   T3WorkflowEngine
 } from "../packages/t3-runtime/dist/index.js"
-import { assertNativeStopped, assertSendAllowed, subscriptionPlan, subscriptionStatus, tick } from "./t3-admission.mjs"
+import {
+  assertNativeStopped,
+  assertSendAllowed,
+  pendingLocalCi,
+  subscriptionPlan,
+  subscriptionStatus,
+  tick
+} from "./t3-admission.mjs"
 import { readQuotas } from "./t3-subscriptions.mjs"
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
@@ -295,7 +302,8 @@ let journal
 try {
   const config = loadConfig(String(flags.get("--config") ?? ""))
   const repository = realpathSync(config.repository)
-  const inspecting = ["board", "explain", "snapshot", "status"].includes(command)
+  const inspecting =
+    ["board", "explain", "snapshot", "status"].includes(command) || (command === "tick" && !flags.has("--apply"))
   const completing = command === "complete-turn"
   const confirming =
     command === "confirm-dispatch" || (command === "reconcile" && flags.get("--outcome") === "confirmed")
@@ -321,8 +329,10 @@ try {
     if (command === "snapshot") {
       out(inspectT3Snapshot(journal, config.projectKey))
     } else {
-      const { engine, driver } = loadDriver(config, journal)
-      if (command === "status") {
+      const { engine, driver, profile } = loadDriver(config, journal)
+      if (command === "tick") {
+        out(await tick({ config, engine, driver, profile, lease: { projectId: config.projectKey } }, false))
+      } else if (command === "status") {
         out(subscriptionStatus({ config, engine, driver }, quotas))
       } else if (command === "board") {
         const board = driver.boardReport(config.projectKey)
@@ -378,7 +388,11 @@ try {
             600_000
           )
         : stepDefaultTimeout
-    lease = journal.acquire(config.projectKey, Math.max(120_000, verifierBudget + 60_000))
+    // PR events and completed worker receipts are not recurring timer ticks.
+    // Let a concurrent host wake finish before reading workflow state.
+    const ttl = Math.max(120_000, verifierBudget + 60_000)
+    const handoff = command === "deliver" || command === "complete-turn" || command === "confirm-dispatch"
+    lease = handoff ? journal.acquireWithin(config.projectKey, ttl, 30_000) : journal.acquire(config.projectKey, ttl)
     if (!lease && command !== "tick")
       throw new Error("Another coordinator holds the project lease; retry once it finishes")
 
@@ -390,7 +404,54 @@ try {
     )
       throw new Error("Managed pull requests require the trusted deliver observation")
     if (command === "tick") {
-      out(lease ? await tick(context, Boolean(flags.get("--apply"))) : { action: "coordinator-busy" })
+      const apply = Boolean(flags.get("--apply"))
+      const result = lease ? await tick(context, apply) : { action: "coordinator-busy" }
+      if (apply && lease && config.projectKey === "lawyerrag-continuous") {
+        const offline = { ...context, assertNativeStopped }
+        const jobs = []
+        const errors = []
+        if (result.action === "quota" && config.continuous?.delivery?.localCi?.preflight === true) {
+          try {
+            const { nextPreflight } = await import("../profiles/lawyerrag/t3-integration.mjs")
+            const run = nextPreflight(offline)
+            if (run) jobs.push(["preflight", run])
+            else if (config.continuous.delivery.localCi.reportOnHold === true && !process.env.T3CODE_THREAD_ID) {
+              const { publishPreflight } = await import("../profiles/lawyerrag/t3-delivery.mjs")
+              const report = publishPreflight(offline, pendingLocalCi(offline))
+              if (report) result.ciReport = report
+            }
+          } catch (error) {
+            errors.push(error)
+          }
+        }
+        if (
+          config.continuous?.remoteUi &&
+          ["quota", "no-new-work", "await-completion", "daily-limit", "awaiting-handoff", "woke-coordinator"].includes(
+            result.action
+          )
+        ) {
+          try {
+            const { nextRemoteBuild } = await import("../profiles/lawyerrag/t3-remote-build.mjs")
+            const build = nextRemoteBuild(offline)
+            if (build) jobs.unshift(["remoteUi", build])
+          } catch (error) {
+            errors.push(error)
+          }
+        }
+        if (jobs.length) {
+          journal.release(lease)
+          lease = null
+          // Open the restricted connection before local CPU checks. Neither
+          // host retains the coordinator lease for the duration of a build.
+          const outcomes = await Promise.allSettled(jobs.map(async ([, run]) => run()))
+          for (const [i, outcome] of outcomes.entries()) {
+            if (outcome.status === "rejected") errors.push(outcome.reason)
+            else result[jobs[i][0]] = outcome.value
+          }
+        }
+        if (errors.length) throw errors[0]
+      }
+      out(result)
     } else if (command === "deliver") {
       if (config.continuous?.delivery?.mode !== "reviewed-pr-merge" || config.projectKey !== "lawyerrag-continuous")
         throw new Error("No reviewed PR delivery configuration")

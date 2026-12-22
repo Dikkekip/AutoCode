@@ -1,0 +1,11 @@
+ARG PYTHON_IMAGE=python@sha256:59ce5371bb6eb927616f5882ac7a38a9230df547ef128c25f2e52327c2639fc6
+FROM ${PYTHON_IMAGE}
+WORKDIR /deps/apps/backend
+COPY uv /usr/local/bin/uv
+COPY apps/backend/pyproject.toml apps/backend/uv.lock /deps/apps/backend/
+COPY libs/common/pyproject.toml /deps/libs/common/
+COPY libs/ingestion/pyproject.toml /deps/libs/ingestion/
+ENV UV_PROJECT_ENVIRONMENT=/venv UV_PYTHON_DOWNLOADS=never UV_NO_CACHE=1
+RUN uv sync --locked --group dev --no-install-project --no-install-package lawyer-rag-common --no-install-package lawyer-rag-ingestion-core && uv pip check --python /venv/bin/python
+ENV PATH=/venv/bin:$PATH
+WORKDIR /work

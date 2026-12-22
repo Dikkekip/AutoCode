@@ -83,7 +83,9 @@ remain verifiable. Never copy authorization or a journal from a previous pilot.
 * T3 can mark a thread `settled` when a run completes. The coordinator still needs
   future wakes for new work. An idle or completed coordinator remains eligible only
   with no active run or pending requests, matching ownership, checkout and provider
-  settings, and no archive or snooze. The usual quota and control checks still apply.
+  settings, and no archive or snooze. A waiting coordinator can also resume if its
+  only task is the monitor for its one open, independently reviewed PR. The usual
+  quota and control checks still apply.
 * Discovery runs once per source, goal, policy, skill and research persona. Delivery has
   priority. Only idle discovery may fast-forward the owned branch from its pinned upstream.
   A no-op or planner defer does not cause an immediate repeat. Verified local candidates stay
@@ -103,7 +105,8 @@ there is capacity. Local-only projects keep their current behavior.
 2. On a handoff wake, the designated coordinator uses the same command with `--apply`.
    This tests the change on current main, creates a new branch at the reviewed commit
    and opens one PR. Link it immediately in T3 and watch until merged. The timer never
-   polls the PR. The next change waits for this one to merge or close.
+   polls the PR. The next PR waits for this one to merge or close. Independent
+   local work can continue alongside its watch.
 3. On a PR event, repeat the guarded command for the same workflow. The adapter requires
    successful checks on that head from the expected workflow, any required approvals,
    resolved reviews, and a clean merge state. It rechecks the base and patch before
@@ -118,6 +121,10 @@ there is capacity. Local-only projects keep their current behavior.
 The operator can inspect `status` for the current PR and next workflow. A changed
 workflow definition, newly enabled deployment path, unexpected remote, stale approval,
 or mismatch between tested and observed sources requires investigation.
+
+The [LawyerRAG local CI and remote build guide](../profiles/lawyerrag/t3-local-ci.md)
+covers the opt-in single GitHub status, local evidence, and restricted Reports UI
+worker. The default adapter continues to require hosted CI.
 
 ### Automated PR repair
 

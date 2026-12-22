@@ -10,6 +10,7 @@ import {
   inspectWork,
   nativeStopped,
   nextHandoff,
+  pendingLocalCi,
   subscriptionPlan,
   subscriptionStatus,
   tick,
@@ -115,6 +116,41 @@ function fixture() {
 }
 
 describe("admission to the existing T3 coordinator", () => {
+  it("reads dry-run tick state while another owner holds the project lease", () => {
+    const { ctx, journal, configPath } = fixture()
+    writeFileSync(configPath, JSON.stringify(ctx.config))
+    ctx.engine.setControl(ctx.lease, "paused", "fixture")
+    const run = (apply: boolean) =>
+      JSON.parse(
+        execFileSync(
+          process.execPath,
+          ["scripts/autocode-t3.mjs", "tick", "--config", configPath, ...(apply ? ["--apply"] : [])],
+          { encoding: "utf8" }
+        )
+      )
+    expect(run(false)).toEqual({ action: "paused" })
+    expect(run(true)).toEqual({ action: "coordinator-busy" })
+    journal.assertOwner(ctx.lease)
+  })
+
+  it("bounds lease waits and never displaces a valid owner or waits in a transaction", () => {
+    const { ctx, journal } = fixture()
+    const key = ctx.lease.projectId
+    const other = new T3Journal(journal.path)
+    cleanups.push(() => other.close())
+    expect(() => other.acquireWithin(key, 30000, -1)).toThrow("Invalid project lease wait")
+    expect(other.acquireWithin(key, 30000, 10)).toBeNull()
+    journal.assertOwner(ctx.lease)
+    journal.transaction(ctx.lease, () => {
+      expect(() => journal.acquireWithin(key, 30000, 10)).toThrow("no open journal transaction")
+    })
+    journal.release(ctx.lease)
+    const next = other.acquireWithin(key, 30000, 0)!
+    expect(next.fence).toBeGreaterThan(ctx.lease.fence)
+    expect(() => journal.assertOwner(ctx.lease)).toThrow("ownership lost")
+    other.release(next)
+  })
+
   it("sends one managed PR handoff ahead of idle discovery without delegating or polling GitHub", async () => {
     const { ctx, host, journal } = fixture()
     const revision = "c".repeat(40)
@@ -333,6 +369,103 @@ describe("admission to the existing T3 coordinator", () => {
     expect(host.send).not.toHaveBeenCalled()
     expect((await tick(ctx, true, host)).action).toBe("woke-coordinator")
     expect(host.send).toHaveBeenCalledTimes(1)
+  })
+  it("continues discovery only beside the single matching managed PR monitor", async () => {
+    const { ctx, thread, host, journal } = fixture()
+    const url = "https://github.com/Example/App/pull/4"
+    const revision = "e".repeat(40)
+    const id = "f".repeat(64)
+    Object.assign(ctx.config.coordinator, { publication: "pull-request", managedHandoff: true })
+    ctx.config.continuous.delivery = { mode: "reviewed-pr-merge", repository: "Example/App" }
+    const pr = { host: "github.com", repository: "example/app", number: 4, state: "open", url, watching: true }
+    const task = { kind: "monitor", awaited: true, taskId: "pull-request-watch:github.com/example/app#4" }
+    const waiting = {
+      ...thread,
+      status: "waiting",
+      pendingBackgroundTasks: [task],
+      openPullRequestCount: 1,
+      pullRequests: [pr]
+    }
+    host.thread.mockReturnValue(waiting)
+    expect((await tick(ctx, true, host)).action).toBe("coordinator-held")
+    const item = {
+      id,
+      phase: "ready",
+      admitted: true,
+      assignments: [],
+      candidate: { revision },
+      review: { accepted: true, revision },
+      verification: { passed: true, revision },
+      policyDigest: ctx.engine.policyDigest,
+      pullRequest: { state: "open", number: 4, url, headSha: revision }
+    }
+    journal.transaction(ctx.lease, () => journal.write("workflow", id, item, 0))
+    for (const edit of [
+      { activeRunId: "running" },
+      { pendingRequestCount: 1 },
+      { blockedOnThreadWait: true },
+      { pendingBackgroundTasks: [] },
+      { pendingBackgroundTasks: [task, { kind: "delegate" }] },
+      { pendingBackgroundTasks: [{ ...task, taskId: task.taskId + "2" }] },
+      { pendingBackgroundTasks: [{ ...task, awaited: false }] },
+      { openPullRequestCount: 2 },
+      { pullRequests: [{ ...pr, watching: false }] },
+      { pullRequests: [{ ...pr, state: "closed" }] },
+      { pullRequests: [{ ...pr, url: url + "2" }] }
+    ]) {
+      host.thread.mockReturnValueOnce({ ...waiting, ...edit })
+      expect((await tick(ctx, true, host)).action).toBe("coordinator-held")
+    }
+    host.thread.mockReturnValueOnce(waiting).mockReturnValueOnce({ ...waiting, latestRunId: "new-event" })
+    expect((await tick(ctx, true, host)).action).toBe("coordinator-held")
+    expect(host.send).not.toHaveBeenCalled()
+    expect(await tick(ctx, true, host)).toMatchObject({ action: "woke-coordinator", role: "research" })
+    expect(host.send).toHaveBeenCalledTimes(1)
+    expect(host.send.mock.calls[0][1]).not.toContain("PR HANDOFF")
+    expect((await tick(ctx, true, host)).action).toBe("cooldown")
+    const ci = { mode: "isolated-backend-v1", publish: false, preflight: true, reportOnHold: false }
+    ctx.config.continuous.delivery.localCi = ci
+    expect(nextHandoff(ctx, { discovery: true })).toBeNull()
+    ci.publish = true
+    expect(pendingLocalCi(ctx, host.thread)).toBeNull()
+    ci.reportOnHold = true
+    const queued = { item: { id: "queued", phase: "verification" } }
+    expect(nextHandoff(ctx, queued)).toBeNull()
+    host.thread.mockReturnValueOnce(thread)
+    expect(pendingLocalCi(ctx, host.thread)).toBeNull()
+    const watch = pendingLocalCi(ctx, host.thread)
+    expect(watch).toMatchObject({ workflow: id, head: revision, number: 4, url })
+    expect(watch.stillIdle()).toBe(true)
+    host.thread.mockReturnValueOnce({ ...waiting, latestRunId: "new" })
+    expect(watch.stillIdle()).toBe(false)
+    host.thread.mockReturnValueOnce({ ...waiting, activeRunId: "busy" })
+    expect(watch.stillIdle()).toBe(false)
+    journal.transaction(ctx.lease, () =>
+      journal.write("pr-ci-report", id + ":" + revision, { state: "reported", number: 4, head: revision }, 0)
+    )
+    expect(pendingLocalCi(ctx, host.thread)).toBeNull()
+    expect(subscriptionStatus(ctx, quotas()).delivery.localCi.report).toMatchObject({ state: "reported", number: 4 })
+    expect(nextHandoff(ctx, queued)).toMatchObject({ workflowId: id, localCi: true })
+    expect(nextHandoff(ctx, { ...queued, pending: {} })).toBeNull()
+    expect(nextHandoff(ctx, { ...queued, stop: "paused" })).toBeNull()
+    expect(nextHandoff(ctx, { stop: "await-completion" })).toBeNull()
+    expect(nextHandoff(ctx, { discovery: true }, [item, item])).toBeNull()
+    expect(nextHandoff(ctx, { discovery: true }, [{ ...item, policyDigest: "changed" }])).toBeNull()
+    expect(nextHandoff(ctx, { discovery: true }, [{ ...item, phase: "rejected" }])).toBeNull()
+    host.thread.mockReturnValueOnce(thread)
+    expect((await tick(ctx, true, host)).action).toBe("await-pr-watch")
+    host.quotas.mockResolvedValueOnce(quotas(false, false))
+    expect((await tick(ctx, true, host)).action).toBe("quota")
+    expect(host.send).toHaveBeenCalledTimes(1)
+    expect(await tick(ctx, true, host)).toMatchObject({ action: "woke-coordinator", role: "local-ci", workflowId: id })
+    expect(host.send.mock.calls[1][1]).toContain("PR HANDOFF")
+    expect(host.send.mock.calls[1][1]).toContain(id + " for reviewed commit " + revision)
+    journal.transaction(ctx.lease, () =>
+      journal.write("pr-ci-handoff", id + ":" + revision, { number: 4, at: Date.now() }, 0)
+    )
+    expect(nextHandoff(ctx, { discovery: true })).toBeNull()
+    expect(nextHandoff(ctx, queued)).toBeNull()
+    expect(host.send).toHaveBeenCalledTimes(2)
   })
   it("keeps prepared work bound to its target, then fences uncertain, running and failed tasks", async () => {
     const { ctx, host, journal } = fixture()

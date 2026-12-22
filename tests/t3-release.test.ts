@@ -152,6 +152,18 @@ describe("adapterEnv", () => {
 })
 
 describe("runRelease", () => {
+  it("allows a concurrent status writer to finish without replaying the release adapter", () => {
+    const ctx = setup()
+    ctx.readMainFn.mockReturnValue(LIVE_SHA)
+    const runner = vi.fn(() => JSON.stringify({ revision: LIVE_SHA, artifactSha256: LIVE_ARTIFACT }))
+    const acquire = vi.spyOn(ctx.journal, "acquire").mockReturnValueOnce(null)
+    expect(runRelease({ ...ctx, runner }, { apply: true })).toMatchObject({ action: "up-to-date" })
+    expect(runner).toHaveBeenCalledTimes(1)
+    expect(acquire).toHaveBeenCalledTimes(2)
+    expect(ctx.journal.read(ctx.config.projectKey, "continuous", "release")?.version).toBe(1)
+    assertLeaseFree(ctx.journal, ctx.config.projectKey)
+  })
+
   it("returns up-to-date when liveSha equals targetSha for dry-run and apply", () => {
     const ctx = setup()
     ctx.readMainFn.mockReturnValue(LIVE_SHA)

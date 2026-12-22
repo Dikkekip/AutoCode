@@ -1,6 +1,7 @@
 // The hosted gate is additional to the local verification, review and readiness receipts.
 // The only remote targets are a reviewed LawyerRAG branch and a squash PR into main.
 import { digest } from "../../packages/t3-runtime/dist/index.js"
+import { localContext, localPolicy, validateBackend } from "./t3-local-ci.mjs"
 import { validateReleaseAdapter } from "./t3-release.mjs"
 
 export const REPO = "Dikkekip/LawyerRAG"
@@ -29,7 +30,7 @@ export function assertPolicy(config, policy) {
       permit.mode === "reviewed-pr-merge" &&
       ((permit.deploy === false && permit.release === false && policy?.autoRelease === false) ||
         (permit.deploy === true && permit.release === true && policy?.autoRelease === true)) &&
-      permit.requiredCheck === "Required CI" &&
+      permit.requiredCheck === (permit.localCi?.publish === true ? localContext : "Required CI") &&
       permit.requireRepositoryApprovals === true &&
       sha.test(permit.workflowsTree) &&
       policy?.mode === "ready_pr" &&
@@ -41,6 +42,7 @@ export function assertPolicy(config, policy) {
       ["approved", "none"].includes(policy.requireReviewDecision),
     "Reviewed LawyerRAG PR and merge authority with aligned release and deployment policy is required"
   )
+  if (permit.localCi !== undefined) localPolicy(config)
   if (permit.release) validateReleaseAdapter(permit.releaseAdapter)
 }
 
@@ -156,7 +158,10 @@ export function assertNoDeployment(repo, workflows, hooks) {
           (h.active === true &&
             Array.isArray(h.events) &&
             h.events.every(
-              (e) => !["*", "push", "pull_request", "create", "workflow_run", "check_suite", "check_run"].includes(e)
+              (e) =>
+                !["*", "push", "pull_request", "create", "workflow_run", "check_suite", "check_run", "status"].includes(
+                  e
+                )
             ))
       ),
     "Repository automation needs review before publication"
@@ -178,7 +183,7 @@ export const query = `query($number:Int!) {
       commits(last:1){nodes{commit{oid statusCheckRollup{state contexts(first:100){pageInfo{hasNextPage} nodes{
         __typename
         ... on CheckRun { name status conclusion checkSuite{app{databaseId} workflowRun{event databaseId workflow{databaseId}}}}
-        ... on StatusContext{context state}
+        ... on StatusContext{id context state description creator{login} commit{oid}}
       }}}}}}
     }
   }
@@ -262,7 +267,33 @@ function validJob(job) {
   )
 }
 
-export function mergeGate(repository, target, number, policy) {
+// A custom commit status by itself is never evidence. Bind the observed GitHub
+// object to the private verification record and the recorded status write.
+export function localStatus(config, target, main, proof) {
+  const { identity, results } = proof
+  requireThat(
+    identity.workflow === target.workflow &&
+      identity.head === target.head &&
+      identity.main === main &&
+      identity.receipt === target.receipt &&
+      sha.test(identity.tree) &&
+      digest(identity.local) === digest(localPolicy(config)) &&
+      proof.digest === digest({ identity, results }) &&
+      ["lint", "focused", "baseline", "schema", "local"].every((name) => results[name]?.passed === true) &&
+      ["secrets", "workflows", "openapi", "backend", "aggregate"].every((name) =>
+        /^[0-9a-f]{64}$/.test(results.local.outputs?.[name])
+      ),
+    "Local CI is incomplete or belongs to a different revision"
+  )
+  validateBackend(results.local)
+  return {
+    context: localContext,
+    state: "success",
+    description: "Passed on main " + main.slice(0, 12) + " | verified result " + proof.digest
+  }
+}
+
+export function mergeGate(repository, target, number, policy, local = undefined) {
   const p = assertPullRequest(repository, target, number)
   if (p.state === "MERGED" && p.closed === true && p.merged === true && sha.test(p.mergeCommit?.oid))
     return { action: "merged", sha: p.mergeCommit.oid }
@@ -308,7 +339,26 @@ export function mergeGate(repository, target, number, policy) {
   )
     return block("unsuccessful-checks")
   const runIds = new Set()
-  for (const name of gates) {
+  if (local !== undefined) {
+    const matches = jobs.filter((j) => j.context === localContext || j.name === localContext)
+    const status = matches[0]
+    if (
+      !local ||
+      matches.length !== 1 ||
+      status.__typename !== "StatusContext" ||
+      status.creator?.login !== "Dikkekip" ||
+      status.commit?.oid !== target.head ||
+      status.state !== "SUCCESS" ||
+      !local.id ||
+      status.id !== local.id ||
+      local.main !== p.baseRefOid ||
+      local.head !== target.head ||
+      status.description !== local.description ||
+      !/^[a-f0-9]{64}$/.test(local.proof)
+    )
+      return block("missing-or-untrusted-local-ci")
+  }
+  for (const name of local === undefined ? gates : []) {
     const matches = jobs.filter((j) => j.name === name || j.context === name)
     const job = matches[0]
     const run = job?.checkSuite?.workflowRun
@@ -325,7 +375,7 @@ export function mergeGate(repository, target, number, policy) {
       return block("missing-or-untrusted-" + name)
     runIds.add(run.databaseId)
   }
-  if (runIds.size !== 1) return block("mixed-check-runs")
+  if (local === undefined && runIds.size !== 1) return block("mixed-check-runs")
   const rule = repository.ref.branchProtectionRule
   if (
     rule !== null &&
@@ -366,7 +416,8 @@ export function mergeGate(repository, target, number, policy) {
   )
     return block("approval-required", "passed")
   if (p.mergeable !== "MERGEABLE" || p.mergeStateStatus !== "CLEAN") return block("github-merge-restriction", "passed")
-  return { action: "eligible", runId: [...runIds][0], base: p.baseRefOid, approvals: approved.size }
+  const evidence = local ? { localProof: local.proof, statusId: local.id } : { runId: [...runIds][0] }
+  return { action: "eligible", ...evidence, base: p.baseRefOid, approvals: approved.size }
 }
 
 export function assertCheckRun(run, target, gate) {

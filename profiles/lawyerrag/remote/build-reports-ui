@@ -1,0 +1,161 @@
+#!/usr/bin/python3 -I
+"""Build an origin/main ancestor on this worker. Only Git transport uses the user's HOME."""
+import fcntl, hashlib, json, os, pwd, re, shutil, stat, subprocess, sys, tarfile, tempfile
+from pathlib import Path
+
+ROOT = Path('/data/projects/.lawyerrag-build-tools')
+REPO = Path('/data/projects/lawyerrag-build/.git')
+URL = 'https://github.com/Dikkekip/LawyerRAG.git'
+IMAGE = 'node:22.23.2-bookworm-slim@sha256:48e4b67d85f87bd551df43704e24d252f56cc5f8e9718841aace50f19948f0f9'
+CACHE, SUMMARY = ROOT/'npm-cache', ROOT/'summary.json'
+UID, GID = os.getuid(), os.getgid()
+FORMAT = 'lawyerrag-reports-ui-v1'
+
+def need(ok, reason):
+    if not ok:
+        sys.exit(reason)
+
+def private(p, mode):
+    s = p.lstat()
+    need(s.st_uid == UID and s.st_mode == mode and (p.is_dir() or s.st_nlink == 1),
+         f'Unexpected file, owner or permissions: {p}')
+    return s.st_size
+
+def digest(p):
+    with p.open('rb') as f:
+        return hashlib.file_digest(f, 'sha256').hexdigest()
+
+def previous():
+    old = None
+    if os.path.lexists(SUMMARY):
+        need(private(SUMMARY, stat.S_IFREG | 0o600) <= 2048, 'Oversized summary')
+        info = json.loads(SUMMARY.read_bytes())
+        h = info['sha256']
+        need(info['format'] == FORMAT and info['status'] == 'success' and
+             re.fullmatch('[a-f0-9]{64}', h) and info['artifact'] == f'reports-ui-{h}.tar.gz',
+             'Unrecognized summary')
+        old = ROOT/info['artifact']
+        need(private(old, stat.S_IFREG | 0o600) == info['bytes'] and digest(old) == h,
+             'Existing artifact failed verification')
+    need(set(ROOT.glob('reports-ui-*.tar.gz')) == ({old} if old else set()), 'Unknown artifact')
+    return old
+
+def build(t, rev, old):
+    env = dict(HOME=str(t), TMPDIR=str(t), PATH='/usr/bin:/bin', LC_ALL='C')
+    def run(*cmd, **kw):
+        subprocess.run(cmd, env=env, cwd=t, check=True, stdin=subprocess.DEVNULL, **kw)
+
+    # Fetch only into a disposable bare repository, borrowing local objects read-only.
+    db = t/'repo.git'
+    def git(*args, repo=db, auth=False):
+        ge = dict(env, GIT_NO_REPLACE_OBJECTS='1', GIT_ALLOW_PROTOCOL='https',
+                  GIT_TERMINAL_PROMPT='0', GIT_ASKPASS='/bin/false',
+                  GIT_ALTERNATE_OBJECT_DIRECTORIES=str(REPO/'objects'))
+        if auth:
+            ge['HOME'] = pwd.getpwuid(UID).pw_dir
+        return subprocess.check_output(['git', '--git-dir='+str(repo), '-c', 'core.hooksPath=/dev/null',
+            '-c', 'credential.interactive=false', '-c', 'http.followRedirects=false', *args],
+            env=ge, cwd=t, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True).removesuffix('\n')
+
+    need(git('config', '--local', '--get-all', 'remote.origin.url', repo=REPO) == URL and
+         git('remote', 'get-url', '--all', 'origin', repo=REPO, auth=True) == URL, 'Wrong origin')
+    git('init', '--quiet', '--bare', '--template=', '--initial-branch=main')
+    git('config', '--local', 'remote.origin.url', URL)
+    need(git('remote', 'get-url', '--all', 'origin', auth=True) == URL, 'Redirected origin')
+    git('fetch', '--no-tags', '--no-auto-maintenance',
+        '--no-recurse-submodules', '--no-write-fetch-head', 'origin',
+        'refs/heads/main:refs/remotes/origin/main', auth=True)
+    main = git('rev-parse', '--verify', 'refs/remotes/origin/main')
+    need(git('cat-file', '-t', rev) == 'commit', 'Expected a commit')
+    git('merge-base', '--is-ancestor', rev, main)
+    tree = git('rev-parse', '--verify', rev+':apps/reports-ui')
+    print(f'Building {rev} UI {tree} against origin/main {main}', flush=True)
+    ui, deps, out = t/'ui', t/'deps', t/'reports'
+    git('archive', '--format=tar', '--output='+str(t/'ui.tar'), tree)
+    with tarfile.open(t/'ui.tar') as src:
+        for m in src:
+            need((m.isdir() or m.isfile()) and not any(x.startswith('.env') or x in
+                 ('.npmrc', 'node_modules') for x in Path(m.name).parts), 'Unsafe source entry')
+            src.extract(m, ui, filter='data')
+    deps.mkdir()
+    out.mkdir()
+    for name in ('package.json', 'package-lock.json'):
+        shutil.copyfile(ui/name, deps/name)
+    lock = json.loads((deps/'package-lock.json').read_bytes())
+    for name, pkg in lock['packages'].items():
+        if name and not (pkg.get('inBundle') and 'resolved' not in pkg):
+            need(re.fullmatch(r'https://registry\.npmjs\.org/[@\w.+~-]+(?:/[\w.+~-]+)?/-/[\w.+~-]+\.tgz',
+                              pkg['resolved']) and re.fullmatch('sha512-[A-Za-z0-9+/]{86}==',
+                              pkg['integrity']), 'Unsafe dependency')
+
+    # The networked container sees only the manifests and cache. Build code runs offline.
+    def docker(src, network, mount, command):
+        run('docker', 'run', '--rm', '--init', '--read-only', '--network='+network, '--log-driver=none',
+            '--cpus=4', '--memory=6g', '--memory-swap=6g', '--pids-limit=256', '--cap-drop=ALL',
+            '--security-opt=no-new-privileges', f'--user={UID}:{GID}', '--tmpfs=/tmp:size=512m,nodev,nosuid,noexec',
+            '-e', 'HOME=/tmp', '-e', 'CI=true', '-e', 'NODE_OPTIONS=--max-old-space-size=4096',
+            '-e', 'RAYON_NUM_THREADS=4', '-e', 'GOMAXPROCS=4', '-w', '/work/apps/reports-ui',
+            '--mount', f'type=bind,src={src},dst=/work/apps/reports-ui', '--mount', 'type=bind,'+mount,
+            IMAGE, 'sh', '-ec', 'umask 077; '+command)
+    docker(deps, 'bridge', f'src={CACHE},dst=/cache',
+           'test "$(node -v)" = v22.23.2 && test "$(npm -v)" = 10.9.8 || exit 1; '
+           'npm ci --ignore-scripts --prefer-offline --no-audit --no-fund --no-update-notifier --logs-max=0 --cache=/cache')
+    (deps/'node_modules').rename(ui/'node_modules')
+    docker(ui, 'none', f'src={out},dst=/work/apps/backend/lawyer_rag/static/reports', 'npm run build:verify')
+
+    files = {}
+    for p in out.rglob('*'):
+        need(not p.is_symlink() and (p.is_dir() or p.is_file()), 'Unsafe output')
+        if p.is_file():
+            files[str(p.relative_to(t))] = p.stat().st_size
+    links = re.findall(r'(?:src|href)="(/reports/[^"]+)"', (out/'index.html').read_text())
+    need(any(re.fullmatch('/reports/assets/index-.+[.]js', k) for k in links)
+         and all(files.get(k[1:]) for k in links), 'Missing UI output')
+    archive = t/'reports.tar.gz'
+    run('tar', '--sort=name', '--mtime=@0', '--numeric-owner', '--owner=0', '--group=0',
+        '--mode=u=rwX,go=rX', '-czf', archive, 'reports')
+    run('gzip', '-t', archive)
+    with tarfile.open(archive) as check:
+        need({m.name:m.size for m in check if m.isfile()} == files, 'Archive mismatch')
+    h = digest(archive)
+    artifact = ROOT/f'reports-ui-{h}.tar.gz'
+    data = dict(format=FORMAT, status='success', revision=rev, ui_tree=tree, origin_main=main,
+                node='22.23.2', npm='10.9.8', image=IMAGE, helper_sha256=digest(Path(__file__)),
+                artifact=artifact.name, sha256=h, bytes=archive.stat().st_size, files=len(files))
+    record = json.dumps(data, sort_keys=True, separators=(',', ':'))+'\n'
+    need(len(record) <= 2048 and previous() == old, 'Output state changed')
+    # Stage on the destination filesystem. Switch the summary only after verifying the copy.
+    with tempfile.TemporaryDirectory(dir=ROOT) as stage:
+        a, s = Path(stage)/artifact.name, Path(stage)/'summary.json'
+        s.write_text(record)
+        if artifact != old:
+            shutil.copyfile(archive, a)
+            need(digest(a) == h, 'Artifact copy failed')
+            os.link(a, artifact)
+        try:
+            (os.replace if old else os.link)(s, SUMMARY)
+        except OSError:
+            if artifact != old:
+                artifact.unlink()
+            raise
+        if old and old != artifact:
+            old.unlink()
+    print(record, end='')
+
+os.umask(0o077)
+need(len(sys.argv) == 2 and re.fullmatch('[a-fA-F0-9]{40}', sys.argv[1]), 'Usage: build-reports-ui FULL_COMMIT_SHA')
+need(UID and ROOT.resolve() == ROOT and REPO.resolve() == REPO, 'Unsafe build location or user')
+private(ROOT, stat.S_IFDIR | 0o700)
+private(Path(__file__), stat.S_IFREG | 0o700)
+fd = os.open(ROOT/'.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+need(private(ROOT/'.lock', stat.S_IFREG | 0o600) == 0, 'Unexpected lock file')
+try:
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    sys.exit('Build already running')
+need(shutil.disk_usage('/var/tmp').free >= 6 * 2**30, 'Need 6 GiB free in /var/tmp')
+need(shutil.disk_usage(ROOT).free >= 2**30, 'Need 1 GiB free for cache and output')
+CACHE.mkdir(mode=0o700, exist_ok=True)
+private(CACHE, stat.S_IFDIR | 0o700)
+with tempfile.TemporaryDirectory(prefix='lawyerrag-ui-', dir='/var/tmp') as scratch:
+    build(Path(scratch), sys.argv[1].lower(), previous())
