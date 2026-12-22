@@ -1,6 +1,8 @@
+import { execFileSync } from "node:child_process"
 import { createHash } from "node:crypto"
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
+import { fileURLToPath } from "node:url"
 import { digest, T3Journal } from "@autocode/t3-runtime"
 import { afterEach, describe, expect, it } from "vitest"
 import { integrationProof, localGit, preflightSlot } from "../profiles/lawyerrag/t3-integration.mjs"
@@ -108,4 +110,30 @@ describe("local CI evidence reuse", () => {
     retain()
     expect(read).toThrow("Invalid retained integration evidence")
   })
+})
+
+it("writes Smart Scan reports to writable temporary storage during read-only CI", () => {
+  const runner = fileURLToPath(new URL("../profiles/lawyerrag/t3-ci-backend.py", import.meta.url))
+  const probe = `
+import importlib.util, json, sys, types
+from unittest.mock import Mock
+
+spec = importlib.util.spec_from_file_location("checks", sys.argv[1])
+checks = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(checks)
+sys.modules["scripts.classify_ci_changes"] = types.SimpleNamespace(
+    classify=lambda paths: dict(backend=True, smart_scan=True, agent_bridge=False, backend_full_contracts=False)
+)
+sys.argv[1] = json.dumps(["apps/backend/tests/test_smart_scan.py"])
+checks.run = Mock()
+checks.pytest = Mock(return_value={"passed": 1, "skipped": 0})
+checks.main()
+command, = [c.args for c in checks.run.call_args_list if "scripts/benchmark_smart_scan_full_vedlegg.py" in c.args]
+print(json.dumps(command))
+`
+  const output = execFileSync("python3", ["-I", "-B", "-c", probe, runner], { encoding: "utf8" })
+  const argv: string[] = JSON.parse(output.trimEnd().split("\n").at(-1)!)
+  expect(argv).toContain("--quality-gate")
+  expect(argv).toContain("--output-dir")
+  expect(argv[argv.indexOf("--output-dir") + 1]).toBe("/tmp/smartscan-eval")
 })

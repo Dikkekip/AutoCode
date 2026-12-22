@@ -129,6 +129,8 @@ def main():
             dataset + "recorded_outputs/smoke.json",
             "--profile",
             "smoke",
+            "--output-dir",
+            "/tmp/smartscan-eval",
             "--quality-gate",
         )
     # Keep the selected contract suite in addition to the separate mandatory six schema checks.

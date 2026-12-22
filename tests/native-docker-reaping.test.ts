@@ -43,7 +43,8 @@ def remaining():
             with open('/proc/' + str(pid) + '/stat') as handle:
                 fields = handle.read().rsplit(')', 1)[1].split()
             states.append({'pid': pid, 'state': fields[0], 'parent': int(fields[1])})
-        except FileNotFoundError:
+        # The process can disappear before open (ENOENT) or during read (ESRCH).
+        except (FileNotFoundError, ProcessLookupError):
             pass
     return states
 deadline = time.monotonic() + 3
