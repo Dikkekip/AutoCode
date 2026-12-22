@@ -10,6 +10,11 @@ import { fileURLToPath } from "node:url"
 import { digest } from "../../packages/t3-runtime/dist/index.js"
 
 const backend = fileURLToPath(new URL("./t3-ci-backend.py", import.meta.url))
+// The contract suite alone can take over ten minutes. Leave time for database
+// startup, the Docker client timeout and cleanup before the lease expires.
+const backendSeconds = 20 * 60
+const postgresSeconds = backendSeconds + 150
+const backendLeaseMs = (postgresSeconds + 30) * 1000
 const hash = (data) => createHash("sha256").update(data).digest("hex")
 const imageId = /^sha256:[a-f0-9]{64}$/
 const deps = [
@@ -183,7 +188,7 @@ function databaseTests(dir, changed, tools) {
     tools.postgres,
     "-k",
     "10",
-    "630",
+    String(postgresSeconds),
     "/usr/local/bin/docker-entrypoint.sh",
     "postgres"
   ]).trim()
@@ -199,10 +204,10 @@ function databaseTests(dir, changed, tools) {
     return job(
       dir,
       tools.backend,
-      ["-k", "5", "480", "/venv/bin/python", "-I", "-B", "/runner.py", JSON.stringify(changed)],
+      ["-k", "5", String(backendSeconds), "/venv/bin/python", "-I", "-B", "/runner.py", JSON.stringify(changed)],
       {
         network: "container:" + id,
-        timeout: 480,
+        timeout: backendSeconds,
         extra: [
           ...mount(backend, "/runner.py"),
           "-e",
@@ -223,8 +228,8 @@ export function runLocalCi(dir, changed, policy, renew) {
   )
   const tools = policy.images
   const outputs = {}
-  function check(name, run) {
-    renew()
+  function check(name, run, leaseMs = 660_000) {
+    renew(leaseMs)
     try {
       const output = run()
       outputs[name] = hash(output)
@@ -238,7 +243,7 @@ export function runLocalCi(dir, changed, policy, renew) {
     job(dir, tools.actionlint, ["-shellcheck=", "-pyflakes=", ".github/workflows/ci.yml", ".github/workflows/test.yml"])
   )
   check("openapi", () => job(dir, tools.swagger, ["validate", "contracts/openapi.yaml"]))
-  const evidence = backendResult(check("backend", () => databaseTests(dir, changed, tools)))
+  const evidence = backendResult(check("backend", () => databaseTests(dir, changed, tools), backendLeaseMs))
   const results = Object.fromEntries(
     ["repository-integrity", "secret-scan", "changes", "backend"].map((name) => [name, { result: "success" }])
   )

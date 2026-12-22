@@ -381,7 +381,7 @@ export function integrationProof(ctx, item, target, main, { detached = false, ca
     if (local) {
       const { changed } = validateDiff(rawChanges(dir, main, tree))
       try {
-        results.local = runLocalCi(dir, changed, local, () => renew(660000))
+        results.local = runLocalCi(dir, changed, local, renew)
       } catch (error) {
         // Never publish test output, and never put potential leaked secrets in the journal.
         const failure = { identity, step: "local-ci", reason: error.message.slice(0, 200) }

@@ -15,6 +15,12 @@ imports, MCP and Prosesskriv with disposable PostgreSQL, changed tests, any
 additional applicable backend suites and the repository's CI aggregate.
 The test sets overlap. Unsupported scope or changed dependency inputs block a pass.
 
+The backend job has 20 minutes for its checks, including the full contract
+suite. The Docker client allows another 20 seconds for shutdown. The disposable
+PostgreSQL instance expires after 22 minutes 30 seconds, and delivery renews
+its project lease for 23 minutes before starting the database. Detached
+preflight builds continue to run without holding the project lease.
+
 Build the backend image with `Dockerfile.t3-local-ci` in a private context containing
 only the Dockerfile, the reviewed Linux `uv` executable (tested with 0.12.3),
 `apps/backend/uv.lock` and the three `pyproject.toml` files in the Dockerfile.

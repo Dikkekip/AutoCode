@@ -1,6 +1,6 @@
-import { mkdtempSync, rmSync } from "node:fs"
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import { digest, resolveT3Personas, T3Journal, T3WorkflowEngine } from "@autocode/t3-runtime"
 import { loadProjectProfile } from "@openclaw/project-profiles"
 import { afterEach, describe, expect, it, vi } from "vitest"
@@ -18,7 +18,13 @@ import {
   REPO_ID
 } from "../profiles/lawyerrag/t3-checks.mjs"
 import { deliver, publishPreflight, sendOnce } from "../profiles/lawyerrag/t3-delivery.mjs"
-import { backendResult, localContext, localPolicy } from "../profiles/lawyerrag/t3-local-ci.mjs"
+import {
+  backendResult,
+  dependencyDigest,
+  localContext,
+  localPolicy,
+  runLocalCi
+} from "../profiles/lawyerrag/t3-local-ci.mjs"
 
 // Keep all network and git activity outside these tests. Exercise real leases,
 // verification receipts, remote operation transitions and workflow closure.
@@ -807,6 +813,43 @@ describe("host reporting during quota holds", () => {
 })
 
 describe("isolated LawyerRAG CI", () => {
+  it("allows the full contract run and keeps PostgreSQL and the lease alive through cleanup", () => {
+    const dir = mkdtempSync(join(tmpdir(), "autocode-local-ci-"))
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }))
+    const changed = "apps/backend/tests/test_example.py"
+    for (const path of [
+      "apps/backend/uv.lock",
+      "apps/backend/pyproject.toml",
+      "libs/common/pyproject.toml",
+      "libs/ingestion/pyproject.toml",
+      ".gitleaks.toml",
+      changed
+    ]) {
+      mkdirSync(dirname(join(dir, path)), { recursive: true })
+      writeFileSync(join(dir, path), "[allowlist]\n")
+    }
+    const images = { backend: "python-image", postgres: "db-image" }
+    const policy = { images, dependencies: dependencyDigest(dir) }
+    const id = "a".repeat(64)
+    const renew = vi.fn()
+    mock.exec.mockClear().mockImplementation((_bin: string, args: string[]) => {
+      if (args.includes(images.postgres)) return id
+      if (args.includes("/runner.py")) throw new Error("backend timed out")
+      return ""
+    })
+    expect(() => runLocalCi(dir, [changed], policy, renew)).toThrow("Local CI failed at backend")
+    const calls = mock.exec.mock.calls
+    const [, db] = calls.find(([, args]) => args.includes(images.postgres))!
+    const [, backend, options] = calls.find(([, args]) => args.includes("/runner.py"))!
+    const seconds = Number(backend[backend.indexOf("-k") + 2])
+    const dbSeconds = Number(db[db.indexOf("-k") + 2])
+    expect(seconds).toBe(20 * 60)
+    expect(options.timeout).toBe((seconds + 20) * 1000)
+    expect(dbSeconds).toBeGreaterThanOrEqual(seconds + 150)
+    expect(renew).toHaveBeenLastCalledWith((dbSeconds + 30) * 1000)
+    expect(calls.at(-1)?.[1]).toEqual(["stop", "--timeout", "3", id])
+  })
+
   it("requires all applicable suites and rejects missing, skipped or out-of-scope checks", () => {
     const flags = { backend: true, agent_bridge: false, smart_scan: false, backend_full_contracts: false }
     const suites = {
